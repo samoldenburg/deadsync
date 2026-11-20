@@ -17,6 +17,10 @@ pub struct ThemeAssetManifest<T> {
     pub fonts: &'static [FontAssetSpec],
     pub textures: T,
     pub texture_needs_repeat_sampler: fn(&str) -> bool,
+    /// Which texture keys get an engine-built mip chain (see
+    /// `deadlib_assets::mipmap`). `deadlib_assets::mipmap::no_mipmaps` keeps
+    /// every texture as it has always been.
+    pub texture_mip_policy: deadlib_assets::mipmap::MipPolicyFn,
 }
 
 /// Theme-provided metrics and colors for canonical column cue composition.

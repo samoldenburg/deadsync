@@ -72,6 +72,7 @@ members = [
     "crates/deadsync-smx",
     "crates/deadsync-theme",
     "crates/deadsync-theme-simply-love",
+    "crates/deadsync-theme-proto",
     "crates/deadsync-updater",
     "crates/deadsync-version",
     "crates/deadlib-video",

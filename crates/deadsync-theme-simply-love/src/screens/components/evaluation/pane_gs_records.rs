@@ -443,6 +443,7 @@ mod tests {
             is_rival,
             is_self,
             is_fail: false,
+            server_grade: None,
         }
     }
 

@@ -94,6 +94,9 @@ pub fn asset_manifest()
         fonts: &resources::FONT_ASSETS,
         textures: resources::initial_texture_assets(),
         texture_needs_repeat_sampler: resources::texture_needs_repeat_sampler,
+        // Simply Love's textures keep ITGmania's look on every backend: its
+        // `(mipmaps)` hints reach the renderer as before, and no engine chain.
+        texture_mip_policy: deadlib_assets::mipmap::no_mipmaps,
     }
 }
 

@@ -5,6 +5,8 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+# Run-time glyph rasterisation for `glyph_cache`.
+ab_glyph = { version = "0.2.32", features = ["variable-fonts"] }
 deadlib-render = { path = "../deadlib-render" }
 deadlib-present = { path = "../deadlib-present" }
 deadlib-render-core = { path = "../deadlib-render-core" }

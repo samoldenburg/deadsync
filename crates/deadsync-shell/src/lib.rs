@@ -53,6 +53,8 @@ mod song_search;
 mod stutter_diag;
 mod sync_analysis;
 mod sync_analysis_cache;
+mod theme_host;
+mod theme_host_gameplay;
 mod transition_effects;
 mod window;
 mod window_state;

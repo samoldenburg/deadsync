@@ -24,6 +24,9 @@ pub struct LeaderboardEntry {
     pub is_rival: bool,
     pub is_self: bool,
     pub is_fail: bool,
+    /// The grade the service assigned the row, when it sends one
+    /// (`ArrowCloud` boards do; `GrooveStats` and local boards do not).
+    pub server_grade: Option<crate::ArrowCloudServerGrade>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -487,6 +490,7 @@ pub(crate) fn machine_leaderboard_entry(
         is_rival: false,
         is_self: false,
         is_fail: play.is_fail,
+        server_grade: None,
     }
 }
 
@@ -657,6 +661,7 @@ pub fn arrowcloud_leaderboard_entry(
         is_rival,
         is_self,
         is_fail: false,
+        server_grade: None,
     }
 }
 
@@ -688,6 +693,7 @@ pub fn arrowcloud_golf_leaderboard_entry(
         is_rival,
         is_self,
         is_fail: false,
+        server_grade: None,
     }
 }
 
@@ -1909,6 +1915,7 @@ mod tests {
             is_rival,
             is_self,
             is_fail: false,
+            server_grade: None,
         }
     }
 

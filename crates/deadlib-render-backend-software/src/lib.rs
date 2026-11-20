@@ -4,6 +4,7 @@ use deadlib_render_core::{
     SamplerDesc, SamplerFilter, SamplerWrap, TextureHandle, TexturedMeshGeometry,
     TexturedMeshInstanceRaw, Yuv420Upload, draw_storage_stats, is_render_target_texture,
     render_target_base_handle, render_target_uses_nearest, texture_sampler_desc,
+    mipmap::{build_mip_chain_rgba8, select_mip, triangle_lod},
 };
 use glam::{Mat4 as Matrix4, Vec4 as Vector4};
 use image::RgbaImage;
@@ -30,15 +31,40 @@ pub struct Texture {
     yuv420: bool,
     // Empty for uploaded byte images; captures retain physical RGBA16F texels.
     half_pixels: Vec<u64>,
+    /// Engine-built levels below `image`, for textures created with mips.
+    mip_chain: Option<Box<MipChain>>,
+}
+
+/// Levels 1.. of a texture's mip chain and the bias its lookups apply.
+pub struct MipChain {
+    levels: Vec<RgbaImage>,
+    lod_bias: f32,
+}
+
+/// What this renderer supports beyond the shared baseline.
+#[must_use]
+pub const fn capabilities() -> deadlib_render_core::Capabilities {
+    deadlib_render_core::Capabilities {
+        mipmaps: true,
+        mip_chain_upload: true,
+        mip_lod_bias: true,
+        ..deadlib_render_core::Capabilities::BASELINE
+    }
 }
 
 pub trait TextureLookup {
     fn software_texture(&self, handle: TextureHandle) -> Option<&Texture>;
 }
 
+type WindowSurface = (
+    softbuffer::Context<Arc<Window>>,
+    softbuffer::Surface<Arc<Window>, Arc<Window>>,
+);
+
 pub struct State {
-    _context: softbuffer::Context<Arc<Window>>,
-    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    /// `None` for a headless renderer, which draws into `headless_pixels`.
+    surface: Option<WindowSurface>,
+    headless_pixels: Vec<u32>,
     window_size: PhysicalSize<u32>,
     surface_resize_pending: bool,
     projection: Matrix4,
@@ -535,14 +561,28 @@ pub fn init(
 
     let context = softbuffer::Context::new(window.clone())?;
     let surface = softbuffer::Surface::new(&context, window)?;
+    Ok(new_state(Some((context, surface)), window_size, projection))
+}
+
+/// A renderer with no window: frames are drawn into memory and read back
+/// with [`capture_frame`]. For offscreen exports and tools.
+#[must_use]
+pub fn init_headless(width: u32, height: u32, projection: Matrix4) -> State {
+    new_state(None, PhysicalSize::new(width, height), projection)
+}
+
+fn new_state(
+    surface: Option<WindowSurface>,
+    window_size: PhysicalSize<u32>,
+    projection: Matrix4,
+) -> State {
     let available_threads = std::thread::available_parallelism()
         .map(std::num::NonZero::get)
         .unwrap_or(1)
         .max(1);
-
-    Ok(State {
-        _context: context,
+    State {
         surface,
+        headless_pixels: Vec::new(),
         window_size,
         surface_resize_pending: true,
         projection,
@@ -555,7 +595,25 @@ pub fn init(
         stripe_bins: StripeBins::warmed(),
         depth: vec![1.0; window_size.width as usize * window_size.height as usize],
         offscreen_targets: Vec::with_capacity(4),
-    })
+    }
+}
+
+/// The last frame drawn by a headless renderer, as straight RGBA.
+///
+/// # Errors
+///
+/// Fails for a windowed renderer, which presents instead of retaining frames.
+pub fn capture_frame(state: &State) -> Result<RgbaImage, Box<dyn Error>> {
+    if state.surface.is_some() {
+        return Err("capture is only available from a headless software renderer".into());
+    }
+    let PhysicalSize { width, height } = state.window_size;
+    let mut image = RgbaImage::new(width, height);
+    for (out, &pixel) in image.pixels_mut().zip(&state.headless_pixels) {
+        let [a, r, g, b] = pixel.to_be_bytes();
+        *out = image::Rgba([r, g, b, a]);
+    }
+    Ok(image)
 }
 
 pub const fn set_thread_hint(state: &mut State, threads: Option<usize>) {
@@ -594,13 +652,114 @@ pub fn create_texture(image: &RgbaImage, sampler: SamplerDesc) -> Result<Texture
         opaque: texture_is_opaque(image),
         yuv420: false,
         half_pixels: Vec::new(),
+        mip_chain: None,
     })
 }
 
+/// A texture that samples `mips` (levels 1.., each half the one above, as
+/// `deadlib_render_core::mipmap` builds them) when minified, with `lod_bias`
+/// added to every level-of-detail. Lookups through a nearest per-draw
+/// sampler read the base level only.
+///
+/// # Errors
+/// A level's size does not follow from the one above it.
+pub fn create_texture_with_mips(
+    image: &RgbaImage,
+    mips: &[RgbaImage],
+    sampler: SamplerDesc,
+    lod_bias: f32,
+) -> Result<Texture, Box<dyn Error>> {
+    check_mip_sizes(image, mips)?;
+    Ok(Texture {
+        image: image.clone(),
+        sampler: SamplerDesc {
+            mipmaps: !mips.is_empty(),
+            ..sampler
+        },
+        opaque: texture_is_opaque(image),
+        yuv420: false,
+        half_pixels: Vec::new(),
+        mip_chain: (!mips.is_empty()).then(|| {
+            Box::new(MipChain {
+                levels: mips.to_vec(),
+                lod_bias,
+            })
+        }),
+    })
+}
+
+fn check_mip_sizes(image: &RgbaImage, mips: &[RgbaImage]) -> Result<(), Box<dyn Error>> {
+    for (index, level) in mips.iter().enumerate() {
+        let expected = deadlib_render_core::mipmap::mip_level_size(
+            image.width(),
+            image.height(),
+            index as u32 + 1,
+        );
+        if level.dimensions() != expected {
+            return Err(std::io::Error::other(format!(
+                "mip level {} is {:?}, expected {expected:?}",
+                index + 1,
+                level.dimensions()
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Levels in `texture`'s chain, base included (1 without mips).
+#[must_use]
+pub fn texture_mip_levels(texture: &Texture) -> u32 {
+    texture
+        .mip_chain
+        .as_ref()
+        .map_or(1, |chain| chain.levels.len() as u32 + 1)
+}
+
+/// Replaces the base level. A texture with mips rebuilds its chain (same
+/// level count where the new size allows) from `image`, so it never samples
+/// stale levels.
 pub fn update_texture(texture: &mut Texture, image: &RgbaImage) -> Result<(), Box<dyn Error>> {
+    if let Some(chain) = texture.mip_chain.as_mut() {
+        let levels = (chain.levels.len() + 1).min(usize::from(u8::MAX)) as u8;
+        chain.levels = build_mip_chain_rgba8(image.as_raw(), image.width(), image.height(), levels)
+            .into_iter()
+            .filter_map(|level| RgbaImage::from_raw(level.width, level.height, level.pixels))
+            .collect();
+        if chain.levels.is_empty() {
+            texture.mip_chain = None;
+            texture.sampler.mipmaps = false;
+        }
+    }
     texture.image.clone_from(image);
     texture.opaque = texture_is_opaque(image);
     texture.yuv420 = false;
+    texture.half_pixels.clear();
+    Ok(())
+}
+
+/// Replaces the base level and the chain below it (same level count).
+///
+/// # Errors
+/// The texture has no chain, the level count changed, or a level's size
+/// does not follow from the one above it.
+pub fn update_texture_with_mips(
+    texture: &mut Texture,
+    image: &RgbaImage,
+    mips: &[RgbaImage],
+) -> Result<(), Box<dyn Error>> {
+    check_mip_sizes(image, mips)?;
+    let Some(chain) = texture.mip_chain.as_mut() else {
+        return Err(std::io::Error::other("texture has no mip chain").into());
+    };
+    if chain.levels.len() != mips.len() {
+        return Err(std::io::Error::other("mip level count changed").into());
+    }
+    for (level, source) in chain.levels.iter_mut().zip(mips) {
+        level.clone_from(source);
+    }
+    texture.image.clone_from(image);
+    texture.opaque = texture_is_opaque(image);
     texture.half_pixels.clear();
     Ok(())
 }
@@ -616,6 +775,7 @@ pub fn create_yuv420_texture(
         opaque: true,
         yuv420: true,
         half_pixels: Vec::new(),
+        mip_chain: None,
     })
 }
 
@@ -701,6 +861,7 @@ fn create_offscreen_target(
             opaque: false,
             yuv420: false,
             half_pixels: vec![0; if float_color { len } else { 0 }],
+            mip_chain: None,
         },
         pixels,
         half_pixels,
@@ -1017,9 +1178,11 @@ pub fn draw(
 
     let backend_setup_started = Instant::now();
     if state.surface_resize_pending {
-        let resize_w = NonZeroU32::new(width).unwrap();
-        let resize_h = NonZeroU32::new(height).unwrap();
-        state.surface.resize(resize_w, resize_h)?;
+        if let Some((_, surface)) = &mut state.surface {
+            let resize_w = NonZeroU32::new(width).unwrap();
+            let resize_h = NonZeroU32::new(height).unwrap();
+            surface.resize(resize_w, resize_h)?;
+        }
         state.surface_resize_pending = false;
     }
 
@@ -1028,7 +1191,17 @@ pub fn draw(
     } else {
         None
     };
-    let mut buffer = state.surface.buffer_mut()?;
+    let mut surface_buffer = match &mut state.surface {
+        Some((_, surface)) => Some(surface.buffer_mut()?),
+        None => {
+            state.headless_pixels.resize(w * h, 0);
+            None
+        }
+    };
+    let buffer: &mut [u32] = match &mut surface_buffer {
+        Some(buffer) => buffer,
+        None => &mut state.headless_pixels,
+    };
     let backend_setup_us = elapsed_us_since(backend_setup_started);
     let backend_record_started = Instant::now();
     let clear = pack_rgba(frame.clear_color);
@@ -1038,7 +1211,7 @@ pub fn draw(
     let prepared_tmesh_triangles = state.prepared_tmesh_triangles.as_slice();
     let stripe_bins = &state.stripe_bins;
     let vertices = if let Some(worker_pool) = worker_pool {
-        let pixels: &mut [u32] = &mut buffer;
+        let pixels: &mut [u32] = buffer;
         worker_pool.install(|| {
             pixels
                 .par_chunks_mut(w * SOFTWARE_ROW_CHUNK)
@@ -1080,7 +1253,7 @@ pub fn draw(
             h,
             0,
             h,
-            &mut byte_writer(&mut buffer),
+            &mut byte_writer(buffer),
             fixed_vertices,
             depth,
         )
@@ -1088,7 +1261,9 @@ pub fn draw(
     let backend_record_us = elapsed_us_since(backend_record_started);
 
     let present_started = Instant::now();
-    buffer.present()?;
+    if let Some(buffer) = surface_buffer {
+        buffer.present()?;
+    }
 
     // The software path retains its own prepared-object and projected-vertex storage.
     let mut storage = draw_storage_stats(frame, None);
@@ -2405,6 +2580,11 @@ fn rasterize_prepared_sprite(
     if width == 0 || height == 0 || stripe_y_start >= stripe_y_end {
         return;
     }
+    let corner = |v: &ScreenVertex| [v.x, v.y, v.u, v.v];
+    let image = image.at_lod(
+        sampler,
+        [corner(&vertices[0]), corner(&vertices[1]), corner(&vertices[2])],
+    );
 
     if let Some(inv_denom) = inv_denom[0] {
         rasterize_triangle_with_inv(
@@ -3078,6 +3258,8 @@ fn rasterize_triangle_tex_color_prepared(
     depth: &mut DepthRows<'_>,
 ) {
     let [v0, v1, v2] = vertices;
+    let corner = |v: &ScreenVertexTexColor| [v.x, v.y, v.u, v.v];
+    let image = image.at_lod(sampler, [corner(v0), corner(v1), corner(v2)]);
     match (texture_mask, opaque) {
         (false, false) => rasterize_triangle_tex_color_mode::<false, false>(
             v0,
@@ -3358,6 +3540,9 @@ fn sample_tex_linear<const OPAQUE: bool, const CHANNELS: usize>(
     v: f32,
     sampler: SamplerDesc,
 ) -> Option<[f32; CHANNELS]> {
+    if let Some(next) = tex_data.next {
+        return sample_tex_trilinear::<OPAQUE, CHANNELS>(tex_data, tex_w, tex_h, next, u, v, sampler);
+    }
     let x = wrap_uv(u, sampler.wrap).mul_add(tex_w as f32, -0.5);
     let y = wrap_uv(v, sampler.wrap).mul_add(tex_h as f32, -0.5);
     // Wrapped UVs put x/y in [-0.5, size - 0.5] (or NaN). Truncation
@@ -3393,6 +3578,82 @@ fn sample_tex_linear<const OPAQUE: bool, const CHANNELS: usize>(
     }))
 }
 
+/// A bilinear lookup without the transparent early-out, so colour from
+/// transparent texels takes part exactly as on a GPU.
+#[inline(always)]
+fn sample_tex_bilinear_raw<const CHANNELS: usize>(
+    tex_data: Texels<'_>,
+    tex_w: usize,
+    tex_h: usize,
+    u: f32,
+    v: f32,
+    sampler: SamplerDesc,
+) -> Option<[f32; CHANNELS]> {
+    let x = wrap_uv(u, sampler.wrap).mul_add(tex_w as f32, -0.5);
+    let y = wrap_uv(v, sampler.wrap).mul_add(tex_h as f32, -0.5);
+    let x0 = x as i32 - i32::from(x < 0.0);
+    let y0 = y as i32 - i32::from(y < 0.0);
+    let fx = clamp01(x - x0 as f32);
+    let fy = clamp01(y - y0 as f32);
+    let ix0 = wrap_index(x0, tex_w, sampler.wrap);
+    let ix1 = wrap_index(x0 + 1, tex_w, sampler.wrap);
+    let iy0 = wrap_index(y0, tex_h, sampler.wrap);
+    let iy1 = wrap_index(y0 + 1, tex_h, sampler.wrap);
+    let colors = [
+        tex_data.pixel::<CHANNELS>(iy0 * tex_w + ix0)?,
+        tex_data.pixel::<CHANNELS>(iy0 * tex_w + ix1)?,
+        tex_data.pixel::<CHANNELS>(iy1 * tex_w + ix0)?,
+        tex_data.pixel::<CHANNELS>(iy1 * tex_w + ix1)?,
+    ];
+    let lerp = |a: f32, b: f32, t: f32| (b - a).mul_add(t, a);
+    Some(std::array::from_fn(|i| {
+        lerp(
+            lerp(colors[0][i], colors[1][i], fx),
+            lerp(colors[2][i], colors[3][i], fx),
+            fy,
+        )
+    }))
+}
+
+/// GL `LINEAR_MIPMAP_LINEAR`: bilinear on two adjacent levels, blended.
+#[cold]
+#[inline(never)]
+fn sample_tex_trilinear<const OPAQUE: bool, const CHANNELS: usize>(
+    tex_data: Texels<'_>,
+    tex_w: usize,
+    tex_h: usize,
+    next: MipNext<'_>,
+    u: f32,
+    v: f32,
+    sampler: SamplerDesc,
+) -> Option<[f32; CHANNELS]> {
+    let upper = sample_tex_bilinear_raw::<CHANNELS>(tex_data, tex_w, tex_h, u, v, sampler)?;
+    let lower_texels = Texels {
+        bytes: next.bytes,
+        half: &[],
+        width: next.width,
+        height: next.height,
+        chain: None,
+        next: None,
+    };
+    let lower = sample_tex_bilinear_raw::<CHANNELS>(
+        lower_texels,
+        next.width.max(1),
+        next.height.max(1),
+        u,
+        v,
+        sampler,
+    )?;
+    let mut color: [f32; CHANNELS] =
+        std::array::from_fn(|i| (lower[i] - upper[i]).mul_add(next.weight, upper[i]));
+    if OPAQUE {
+        color[CHANNELS - 1] = 1.0;
+    } else if color[CHANNELS - 1] == 0.0 {
+        return None;
+    }
+    Some(color)
+}
+
 #[inline(always)]
 fn sample_alpha_linear(
     tex_data: Texels<'_>,
@@ -3413,12 +3674,26 @@ struct Texels<'a> {
     half: &'a [u64],
     width: usize,
     height: usize,
+    /// The texture's mip chain while these are its base level; level
+    /// selection ([`Texels::at_lod`]) consumes it.
+    chain: Option<&'a MipChain>,
+    /// The next smaller level and its weight, for a trilinear lookup.
+    next: Option<MipNext<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct MipNext<'a> {
+    bytes: &'a [u8],
+    width: usize,
+    height: usize,
+    weight: f32,
 }
 
 impl Texture {
     fn texels(&self) -> Texels<'_> {
         Texels {
             half: &self.half_pixels,
+            chain: self.mip_chain.as_deref(),
             ..(&self.image).into()
         }
     }
@@ -3431,6 +3706,57 @@ impl<'a> From<&'a RgbaImage> for Texels<'a> {
             half: &[],
             width: image.width() as usize,
             height: image.height() as usize,
+            chain: None,
+            next: None,
+        }
+    }
+}
+
+impl<'a> Texels<'a> {
+    /// The level (and for linear filtering, the trilinear neighbour) GL picks
+    /// for a draw whose screen-to-texture map is the affine map of `corners`
+    /// (screen x, y and normalised u, v of three vertices). The map is the
+    /// same at every pixel of a sprite or triangle, so the level is too.
+    /// Textures without mips, or samplers without them, are unchanged.
+    #[inline(always)]
+    fn at_lod(self, sampler: SamplerDesc, corners: [[f32; 4]; 3]) -> Self {
+        let Some(chain) = self.chain else {
+            return self;
+        };
+        if !sampler.mipmaps {
+            return Self { chain: None, ..self };
+        }
+        let lambda = triangle_lod(corners, self.width as u32, self.height as u32);
+        let levels = (chain.levels.len() + 1).min(usize::from(u8::MAX)) as u8;
+        let (level, weight) = select_mip(
+            lambda,
+            chain.lod_bias,
+            levels,
+            sampler.filter == SamplerFilter::Linear,
+        );
+        let pick = |level: usize| -> (&'a [u8], usize, usize) {
+            match level.checked_sub(1).and_then(|i| chain.levels.get(i)) {
+                Some(image) => (image.as_raw(), image.width() as usize, image.height() as usize),
+                None => (self.bytes, self.width, self.height),
+            }
+        };
+        let (bytes, width, height) = pick(level);
+        let next = (weight > 0.0).then(|| {
+            let (bytes, width, height) = pick(level + 1);
+            MipNext {
+                bytes,
+                width,
+                height,
+                weight,
+            }
+        });
+        Self {
+            bytes,
+            half: if level == 0 { self.half } else { &[] },
+            width,
+            height,
+            chain: None,
+            next,
         }
     }
 }
@@ -4908,6 +5234,7 @@ mod tests {
             opaque: false,
             yuv420: false,
             half_pixels: Vec::new(),
+            mip_chain: None,
         };
         let gradient = texture(RgbaImage::from_fn(128, 128, |x, y| {
             image::Rgba([(x * 2) as u8, (y * 2) as u8, 0, 255])
@@ -6913,6 +7240,7 @@ mod tests {
                 opaque: false,
                 yuv420: false,
                 half_pixels: Vec::new(),
+                mip_chain: None,
             },
             lookups: AtomicUsize::new(0),
         }

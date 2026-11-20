@@ -1,5 +1,5 @@
 use deadlib_render_core::{
-    BlendMode, CameraUploadCache, DenseSlotMap, DrawOp, DrawStats, MeshSampler, RenderFrame,
+    BlendMode, CameraUploadCache, Capabilities, DenseSlotMap, DrawOp, DrawStats, MeshSampler, RenderFrame,
     RenderTargetFrame, SamplerDesc, SamplerFilter, SamplerWrap, SpriteInstanceRaw, TMeshCacheKey,
     TextureHandle, TexturedMeshBufferCache, TexturedMeshInstanceRaw, TexturedMeshUploads,
     TexturedMeshVertex, Yuv420Upload, draw_storage_stats, is_render_target_texture,
@@ -210,7 +210,8 @@ const TMESH_ATTRIBS: [(u32, &str); 16] = [
 #[derive(Debug)]
 // The render thread owns GL state. The atomic fixed slot retains Sync for
 // texture lookup; each draw changes at most four parameters and never allocates.
-pub struct Texture(TextureImages, SamplerDesc, AtomicU8);
+// The last field is the level count: 1, or an engine-built mip chain's.
+pub struct Texture(TextureImages, SamplerDesc, AtomicU8, u8);
 
 #[derive(Debug)]
 enum TextureImages {
@@ -325,6 +326,7 @@ pub struct State {
     vsync_enabled: bool,
     screenshot_requested: bool,
     captured_frame: Option<RgbaImage>,
+    capabilities: Capabilities,
 }
 
 pub fn init(
@@ -656,6 +658,7 @@ pub fn init(
         gl.use_program(None);
     }
 
+    let capabilities = query_capabilities(&gl, api);
     let state = State {
         gl,
         gl_surface,
@@ -692,6 +695,7 @@ pub fn init(
         vsync_enabled,
         screenshot_requested: false,
         captured_frame: None,
+        capabilities,
     };
 
     info!("OpenGL backend initialized successfully.");
@@ -826,8 +830,159 @@ pub fn create_texture(
                 }
                 .slot() as u8,
             ),
+            1,
         )
     })
+}
+
+/// What this context supports beyond the shared baseline.
+#[must_use]
+pub const fn capabilities(state: &State) -> Capabilities {
+    state.capabilities
+}
+
+fn query_capabilities(gl: &glow::Context, api: GlApi) -> Capabilities {
+    // SAFETY: a parameter query on the current context; no pointers retained.
+    let max_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
+    gl_capabilities(api, u32::try_from(max_texture_size).ok().filter(|&size| size > 0))
+}
+
+/// Mip chains are uploaded level by level with `glTexImage2D` (GL 1.0 and
+/// ES 2.0), so every path supports them. A per-texture LOD bias
+/// (`GL_TEXTURE_LOD_BIAS`) exists on desktop GL only; ES samples unbiased.
+const fn gl_capabilities(api: GlApi, max_texture_size: Option<u32>) -> Capabilities {
+    Capabilities {
+        mipmaps: true,
+        mip_chain_upload: true,
+        mip_lod_bias: matches!(api, GlApi::Desktop),
+        max_texture_size,
+        ..Capabilities::BASELINE
+    }
+}
+
+/// The minification filter for a texture's current sampler. Only textures
+/// created with an engine mip chain ever store `mipmaps: true`; every other
+/// texture keeps the plain filter it has always had.
+const fn gl_min_filter(desc: SamplerDesc) -> u32 {
+    match (desc.filter, desc.mipmaps) {
+        (SamplerFilter::Linear, false) => glow::LINEAR,
+        (SamplerFilter::Nearest, false) => glow::NEAREST,
+        (SamplerFilter::Linear, true) => glow::LINEAR_MIPMAP_LINEAR,
+        (SamplerFilter::Nearest, true) => glow::NEAREST_MIPMAP_NEAREST,
+    }
+}
+
+/// A texture sampling `mips` (levels 1.., as `deadlib_render_core::mipmap`
+/// builds them) when minified: trilinear for linear filtering, with
+/// `lod_bias` where the context supports it. Draws through a nearest
+/// per-draw sampler read the base level, as ITGmania does.
+///
+/// # Errors
+/// GL object creation fails or a level's size does not follow.
+pub fn create_texture_with_mips(
+    state: &State,
+    image: &RgbaImage,
+    mips: &[RgbaImage],
+    sampler: SamplerDesc,
+    lod_bias: f32,
+) -> Result<Texture, String> {
+    if mips.is_empty() {
+        return create_texture(state, image, sampler);
+    }
+    check_mip_sizes(image, mips)?;
+    let levels = u8::try_from(mips.len() + 1).map_err(|_| "too many mip levels".to_string())?;
+    let desc = SamplerDesc {
+        mipmaps: true,
+        ..sampler
+    };
+    let gl = &state.gl;
+    let texture = create_gl_texture(
+        gl,
+        image.width(),
+        image.height(),
+        glow::RGBA8,
+        glow::RGBA,
+        image.as_raw(),
+        desc,
+    )?;
+    // SAFETY: `texture` is bound by `create_gl_texture` on the live context,
+    // and every level slice stays alive for its upload call.
+    unsafe {
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, i32::from(levels - 1));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            gl_min_filter(desc) as i32,
+        );
+        if lod_bias != 0.0 && state.capabilities.mip_lod_bias {
+            gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_LOD_BIAS, lod_bias);
+        }
+        for (index, level) in mips.iter().enumerate() {
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                index as i32 + 1,
+                glow::RGBA8 as i32,
+                level.width() as i32,
+                level.height() as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                PixelUnpackData::Slice(Some(level.as_raw())),
+            );
+        }
+    }
+    Ok(Texture(
+        TextureImages::Rgba(texture),
+        desc,
+        AtomicU8::new(desc.slot() as u8),
+        levels,
+    ))
+}
+
+fn check_mip_sizes(image: &RgbaImage, mips: &[RgbaImage]) -> Result<(), String> {
+    for (index, level) in mips.iter().enumerate() {
+        let expected = deadlib_render_core::mipmap::mip_level_size(
+            image.width(),
+            image.height(),
+            index as u32 + 1,
+        );
+        if level.dimensions() != expected {
+            return Err(format!(
+                "mip level {} is {:?}, expected {expected:?}",
+                index + 1,
+                level.dimensions()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Levels in `texture`, base included (1 without an engine mip chain).
+#[inline(always)]
+#[must_use]
+pub fn texture_mip_levels(texture: &Texture) -> u32 {
+    u32::from(texture.3)
+}
+
+/// Replaces the base level and the chain below it (same level count).
+///
+/// # Errors
+/// The texture is YUV, its level count differs, or a level's size does not follow.
+pub fn update_texture_with_mips(
+    state: &State,
+    texture: &Texture,
+    image: &RgbaImage,
+    mips: &[RgbaImage],
+) -> Result<(), String> {
+    if mips.len() + 1 != usize::from(texture.3) {
+        return Err("mip level count changed".to_string());
+    }
+    check_mip_sizes(image, mips)?;
+    upload_level(state, texture, 0, image)?;
+    for (index, level) in mips.iter().enumerate() {
+        upload_level(state, texture, index as i32 + 1, level)?;
+    }
+    Ok(())
 }
 
 fn create_gl_texture(
@@ -890,7 +1045,25 @@ fn create_gl_texture(
     }
 }
 
+/// Replaces the base level. A texture with a mip chain rebuilds it from
+/// `image` (same level count) so minified draws never sample stale levels.
 pub fn update_texture(state: &State, texture: &Texture, image: &RgbaImage) -> Result<(), String> {
+    if texture.3 > 1 {
+        let mips: Vec<RgbaImage> = deadlib_render_core::mipmap::build_mip_chain_rgba8(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            texture.3,
+        )
+        .into_iter()
+        .filter_map(|level| RgbaImage::from_raw(level.width, level.height, level.pixels))
+        .collect();
+        return update_texture_with_mips(state, texture, image, &mips);
+    }
+    upload_level(state, texture, 0, image)
+}
+
+fn upload_level(state: &State, texture: &Texture, level: i32, image: &RgbaImage) -> Result<(), String> {
     let gl = &state.gl;
     let w = i32::try_from(image.width()).map_err(|_| "texture width overflow".to_string())?;
     let h = i32::try_from(image.height()).map_err(|_| "texture height overflow".to_string())?;
@@ -905,7 +1078,7 @@ pub fn update_texture(state: &State, texture: &Texture, image: &RgbaImage) -> Re
         gl.bind_texture(glow::TEXTURE_2D, Some(*raw_texture));
         gl.tex_sub_image_2d(
             glow::TEXTURE_2D,
-            0,
+            level,
             0,
             0,
             w,
@@ -973,6 +1146,7 @@ pub fn create_yuv420_texture(
             }
             .slot() as u8,
         ),
+        1,
     ))
 }
 
@@ -1142,6 +1316,7 @@ fn create_offscreen_target(
                 TextureImages::Rgba(raw),
                 SamplerDesc::default(),
                 AtomicU8::new(SamplerDesc::default().slot() as u8),
+                1,
             ),
             framebuffer,
             depth,
@@ -1228,10 +1403,17 @@ fn apply_texture_sampler(
         SamplerWrap::Repeat => glow::REPEAT,
     };
     // SAFETY: callers have bound this texture on the live render context.
-    // This backend stores only level zero, so minification cannot sample mips.
+    // Only engine mip-chain textures ever want `mipmaps` (bit 4); every
+    // other texture stores level zero alone and keeps its plain filter.
     unsafe {
+        if changes & 5 != 0 {
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                gl_min_filter(desc) as i32,
+            );
+        }
         if changes & 1 != 0 {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
         }
         if changes & 2 != 0 {
@@ -3439,11 +3621,66 @@ mod vertex_state_tests;
 mod tests {
     use super::{
         GlApi, GlPath, GlVersion, SamplerFilter, Texture, base_instance_capability,
-        changed_texture_sampler, clamp_vertex_count, gl_state_update, parse_gl_version,
-        surface_extent,
+        changed_texture_sampler, clamp_vertex_count, gl_capabilities, gl_min_filter,
+        gl_state_update, parse_gl_version, surface_extent,
     };
     use deadlib_render_core::{SamplerDesc, SamplerWrap};
     use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[test]
+    fn only_mip_chain_samplers_select_mip_filters() {
+        use deadlib_render_core::{MeshSampler, texture_sampler_desc};
+        for wrap in [SamplerWrap::Clamp, SamplerWrap::Repeat] {
+            for filter in [SamplerFilter::Linear, SamplerFilter::Nearest] {
+                // `create_texture` stores `mipmaps: false` whatever the hint
+                // (Simply Love's noteskins ask for mips), so every per-draw
+                // variant of such a texture keeps today's plain filter.
+                let plain = SamplerDesc { filter, wrap, mipmaps: false };
+                let base_filter = match filter {
+                    SamplerFilter::Linear => glow::LINEAR,
+                    SamplerFilter::Nearest => glow::NEAREST,
+                };
+                for repeat in [false, true] {
+                    for sampler in [
+                        None,
+                        Some(MeshSampler { filter: SamplerFilter::Linear, wrap }),
+                        Some(MeshSampler { filter: SamplerFilter::Nearest, wrap }),
+                    ] {
+                        let desc = texture_sampler_desc(plain, 1, repeat, sampler);
+                        assert!(!desc.mipmaps);
+                        assert!(matches!(gl_min_filter(desc), glow::LINEAR | glow::NEAREST));
+                    }
+                }
+                assert_eq!(gl_min_filter(plain), base_filter);
+            }
+        }
+        let chain = SamplerDesc { filter: SamplerFilter::Linear, wrap: SamplerWrap::Clamp, mipmaps: true };
+        assert_eq!(gl_min_filter(chain), glow::LINEAR_MIPMAP_LINEAR);
+        // A nearest per-draw override samples the base level only.
+        let nearest = texture_sampler_desc(
+            chain,
+            1,
+            false,
+            Some(deadlib_render_core::MeshSampler { filter: SamplerFilter::Nearest, wrap: SamplerWrap::Clamp }),
+        );
+        assert_eq!(gl_min_filter(nearest), glow::NEAREST);
+        // Switching a chain texture's per-draw sampler must rewrite the min
+        // filter (bit 4) even when the filter itself (bit 1) is unchanged.
+        let slot = AtomicU8::new(chain.slot() as u8);
+        let changes = changed_texture_sampler(&slot, SamplerDesc { mipmaps: false, ..chain }).unwrap();
+        assert_eq!(changes & 5, 4);
+    }
+
+    #[test]
+    fn capabilities_report_mip_chains_and_desktop_only_bias() {
+        let desktop = gl_capabilities(GlApi::Desktop, Some(16384));
+        assert!(desktop.mipmaps && desktop.mip_chain_upload && desktop.mip_lod_bias);
+        assert!(!desktop.generates_mipmaps);
+        assert_eq!(desktop.max_msaa_samples, 1);
+        assert_eq!(desktop.max_texture_size, Some(16384));
+        let es = gl_capabilities(GlApi::Gles, None);
+        assert!(es.mip_chain_upload && !es.mip_lod_bias);
+    }
 
     #[test]
     fn surface_extent_clamps_zero_dims() {

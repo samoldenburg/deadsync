@@ -532,7 +532,7 @@ fn retain_lobby_effects(effects: &mut Vec<ThemeEffect>) {
     debug_assert!(effects.len() <= MAX_TRANSITION_LOBBY_EFFECTS);
 }
 
-fn song_lua_seed() -> u32 {
+pub(crate) fn song_lua_seed() -> u32 {
     // Match native ITGmania's wall-time seed, resolved once per load so all
     // compilation probes and retries use the same random stream.
     std::time::SystemTime::now()
@@ -541,11 +541,11 @@ fn song_lua_seed() -> u32 {
         .as_secs() as u32
 }
 
-fn gameplay_viewport(metrics: Metrics) -> GameplayViewport {
+pub(crate) fn gameplay_viewport(metrics: Metrics) -> GameplayViewport {
     GameplayViewport::new(metrics.right - metrics.left, metrics.top - metrics.bottom)
 }
 
-fn gameplay_session() -> GameplaySession {
+pub(crate) fn gameplay_session() -> GameplaySession {
     let (session, active_profile_ids) = profile::get_session_snapshot_with_active_ids();
     GameplaySession {
         play_style: gameplay_play_style_from_profile(session.play_style),
@@ -785,7 +785,9 @@ pub(crate) const fn scorebox_pane_filter(
     }
 }
 
-fn simply_love_visual_policy(config: &config::app_config::Config) -> SimplyLoveVisualPolicyView {
+pub(crate) fn simply_love_visual_policy(
+    config: &config::app_config::Config,
+) -> SimplyLoveVisualPolicyView {
     let srpg10 = config.visual_style.is_srpg()
         && matches!(config.srpg_variant, config::theme::SrpgVariant::Srpg10);
     let ecs15 = visual_styles::ecs15_active(config.visual_style, config.srpg_variant);
@@ -955,7 +957,7 @@ fn independent_banner_video_paths<'a>(
         .collect()
 }
 
-fn prewarm_gameplay_text_layout_cache(
+pub(crate) fn prewarm_gameplay_text_layout_cache(
     assets: &AssetManager,
     metrics: &Metrics,
     cache: &mut compose::TextLayoutCache,
@@ -1046,7 +1048,7 @@ fn prewarm_gameplay_text_layout_cache(
 }
 
 #[inline(always)]
-fn arrow_effect_time_seconds(at: Instant) -> f64 {
+pub(crate) fn arrow_effect_time_seconds(at: Instant) -> f64 {
     deadlib_platform::host_time::instant_nanos(at) as f64 / 1_000_000_000.0
 }
 
@@ -3337,7 +3339,7 @@ impl App {
         changed
     }
 
-    fn gameplay_stage_result(gameplay: &gameplay::State) -> stage_stats::StageSummary {
+    pub(crate) fn gameplay_stage_result(gameplay: &gameplay::State) -> stage_stats::StageSummary {
         let online = std::array::from_fn(|player| {
             if player >= gameplay.num_players().min(MAX_PLAYERS) {
                 return Default::default();
@@ -3370,7 +3372,7 @@ impl App {
         )
     }
 
-    fn execute_evaluation_score_runtime(gameplay: &gameplay::State) {
+    pub(crate) fn execute_evaluation_score_runtime(gameplay: &gameplay::State) {
         // Persist one score file per play, including fails and replay lane input,
         // unless the gameplay runtime marked the run as disqualified.
         scores::save_local_scores_from_gameplay(gameplay);
@@ -7648,7 +7650,7 @@ impl App {
         true
     }
 
-    fn refresh_gameplay_background_path(
+    pub(crate) fn refresh_gameplay_background_path(
         state: &mut gameplay::State,
         show_video_backgrounds: bool,
     ) -> Option<PathBuf> {
@@ -11273,6 +11275,9 @@ pub fn init_paths(dirs: &AppDirs) -> Result<(), &'static str> {
     )?;
     deadsync_updater::init_cache_dir(dirs.cache_dir.clone())
 }
+
+// Experimental startup path for themes other than Simply Love.
+pub use crate::theme_host::{requested_theme, run as run_theme};
 
 pub fn run(
     dirs: AppDirs,

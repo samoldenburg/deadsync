@@ -318,5 +318,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // Experimental: `--theme <name>` runs another theme in place of the default app.
+    if let Some(theme) = app::requested_theme(&cli.remaining) {
+        return app::run_theme(theme, &dirs, audio, music_clock);
+    }
+
     app::run(dirs, audio, music_clock, live_case)
 }

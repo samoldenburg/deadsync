@@ -74,6 +74,7 @@ pub fn load_initial_assets<T>(
 where
     T: IntoIterator<Item = deadlib_assets::TextureAssetSpec>,
 {
+    assets.set_mip_policy(manifest.texture_mip_policy);
     let jobs = textures::initial_texture_jobs(
         manifest.textures,
         paths(),

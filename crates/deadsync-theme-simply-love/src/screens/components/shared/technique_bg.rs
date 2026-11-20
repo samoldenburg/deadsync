@@ -529,6 +529,7 @@ mod tests {
                 textures: crate::resources::initial_texture_assets()
                     .filter(|asset| asset.path.starts_with("menu_bg_technique/")),
                 texture_needs_repeat_sampler: crate::resources::texture_needs_repeat_sampler,
+                texture_mip_policy: deadlib_assets::mipmap::no_mipmaps,
             },
         )
         .expect("Technique startup textures");

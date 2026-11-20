@@ -10,7 +10,7 @@ use deadlib_render_backend_vulkan as vulkan;
 use deadlib_render_backend_wgpu as wgpu_core;
 // The renderer and its core contract form one public umbrella.
 pub use deadlib_render_core::{
-    BackendType, BlendMode, CameraUploadCache, ClockDomainTrace, DRAW_STORAGE_NAMES,
+    BackendType, BlendMode, Capabilities, CameraUploadCache, ClockDomainTrace, DRAW_STORAGE_NAMES,
     DRAW_STORAGE_SLOTS, DenseSlotMap, DrawOp, DrawStats, DrawStorageStats, FastU64Map,
     INVALID_TEXTURE_HANDLE, INVALID_TMESH_CACHE_KEY, MeshRun, MeshSampler, MeshVertex, PresentModePolicy,
     PresentModeTrace, PresentStats, ProjectionMatrix, RENDER_TARGET_TEXTURE_BIT, RenderFrame,
@@ -258,10 +258,7 @@ impl Backend {
             #[cfg(target_os = "macos")]
             BackendImpl::MetalWgpu(state) => wgpu_core::capture_frame(state),
             BackendImpl::OpenGLWgpu(state) => wgpu_core::capture_frame(state),
-            BackendImpl::Software(_) => Err(std::io::Error::other(
-                "Screenshot capture is not implemented for Software renderer yet",
-            )
-            .into()),
+            BackendImpl::Software(state) => software::capture_frame(state),
             #[cfg(target_os = "windows")]
             BackendImpl::DirectX(state) => wgpu_core::capture_frame(state),
         }
@@ -375,6 +372,97 @@ impl Backend {
         }
     }
 
+    /// What the active backend supports beyond the shared baseline.
+    ///
+    /// OpenGL and the software renderer sample engine-built mip chains;
+    /// Metal builds its own for samplers that ask for mipmaps; wgpu and
+    /// Vulkan store one level (their samplers would honour a chain, but they
+    /// do not upload one yet), so callers send them level 0 only.
+    #[must_use]
+    pub fn capabilities(&self) -> Capabilities {
+        const SINGLE_LEVEL: Capabilities = Capabilities::BASELINE;
+        match &self.0 {
+            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+            BackendImpl::Vulkan(_) | BackendImpl::VulkanWgpu(_) => SINGLE_LEVEL,
+            #[cfg(target_os = "macos")]
+            BackendImpl::Metal(_) => Capabilities {
+                mipmaps: true,
+                generates_mipmaps: true,
+                ..SINGLE_LEVEL
+            },
+            #[cfg(target_os = "macos")]
+            BackendImpl::MetalWgpu(_) => SINGLE_LEVEL,
+            BackendImpl::OpenGL(state) => opengl::capabilities(state),
+            BackendImpl::OpenGLWgpu(_) => SINGLE_LEVEL,
+            BackendImpl::Software(_) => software::capabilities(),
+            #[cfg(target_os = "windows")]
+            BackendImpl::DirectX(_) => SINGLE_LEVEL,
+        }
+    }
+
+    /// A texture that samples `mips` (levels 1.. as
+    /// [`deadlib_render_core::mipmap::build_mip_chain_rgba8`] builds them)
+    /// when minified, with `lod_bias` added to its level of detail where
+    /// [`Capabilities::mip_lod_bias`] holds. Backends without
+    /// [`Capabilities::mip_chain_upload`] get `image` alone and `sampler`
+    /// unchanged, exactly as [`Self::create_texture`].
+    pub fn create_texture_with_mips(
+        &mut self,
+        image: &RgbaImage,
+        mips: &[RgbaImage],
+        sampler: SamplerDesc,
+        lod_bias: f32,
+    ) -> Result<Texture, Box<dyn Error>> {
+        match &mut self.0 {
+            BackendImpl::OpenGL(state) => {
+                opengl::create_texture_with_mips(state, image, mips, sampler, lod_bias)
+                    .map(Texture::OpenGL)
+                    .map_err(Into::into)
+            }
+            BackendImpl::Software(_) => {
+                software::create_texture_with_mips(image, mips, sampler, lod_bias)
+                    .map(Texture::Software)
+            }
+            _ => self.create_texture(image, sampler),
+        }
+    }
+
+    /// Replaces a texture's base level and its mip chain (same level count).
+    /// A texture without a chain takes `image` alone.
+    pub fn update_texture_with_mips(
+        &mut self,
+        texture: &mut Texture,
+        image: &RgbaImage,
+        mips: &[RgbaImage],
+    ) -> Result<(), Box<dyn Error>> {
+        if Self::texture_mip_levels(texture) <= 1 {
+            return self.update_texture(texture, image);
+        }
+        match (&mut self.0, texture) {
+            (BackendImpl::OpenGL(state), Texture::OpenGL(texture)) => {
+                opengl::update_texture_with_mips(state, texture, image, mips).map_err(Into::into)
+            }
+            (BackendImpl::Software(_), Texture::Software(texture)) => {
+                software::update_texture_with_mips(texture, image, mips)
+            }
+            _ => Err(std::io::Error::other("texture/backend mismatch").into()),
+        }
+    }
+
+    /// Levels in `texture`, base included: 1 unless it was created with an
+    /// engine mip chain. (Metal's own chains for the `mipmaps` hint are not
+    /// counted; they are invisible to the engine.)
+    #[must_use]
+    pub fn texture_mip_levels(texture: &Texture) -> u32 {
+        match texture {
+            Texture::OpenGL(texture) => opengl::texture_mip_levels(texture),
+            Texture::Software(texture) => software::texture_mip_levels(texture),
+            _ => 1,
+        }
+    }
+
+    /// Replaces a texture's base level. Textures with an engine mip chain
+    /// rebuild it from `image`, so they never sample stale levels.
     pub fn update_texture(
         &mut self,
         texture: &mut Texture,
@@ -596,6 +684,19 @@ impl Backend {
 ///
 /// # Errors
 /// Returns an error if the graphics device or surface cannot be initialized.
+/// A software renderer with no window, for offscreen exports and tools.
+/// Draw frames as usual and read each back with [`Backend::capture_frame`].
+#[must_use]
+pub fn create_headless_software_backend(
+    width: u32,
+    height: u32,
+    projection: ProjectionMatrix,
+) -> Backend {
+    Backend(BackendImpl::Software(Box::new(software::init_headless(
+        width, height, projection,
+    ))))
+}
+
 pub fn create_backend(
     backend_type: BackendType,
     window: Arc<Window>,

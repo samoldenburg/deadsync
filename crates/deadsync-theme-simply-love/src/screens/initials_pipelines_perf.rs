@@ -28,6 +28,7 @@ fn fixture(rows: usize, count: usize, distinct: bool) -> (Vec<StageSummary>, Lea
                         is_rival: j % 2 == 0,
                         is_self: j % 3 == 0,
                         is_fail: false,
+                        server_grade: None,
                     })
                     .collect()
             });

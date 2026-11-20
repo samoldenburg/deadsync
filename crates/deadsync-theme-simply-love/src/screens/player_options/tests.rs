@@ -3663,6 +3663,7 @@ pub(super) mod tests {
                 fonts: &crate::resources::FONT_ASSETS,
                 textures: std::iter::empty(),
                 texture_needs_repeat_sampler: crate::resources::texture_needs_repeat_sampler,
+                texture_mip_policy: deadlib_assets::mipmap::no_mipmaps,
             },
         )
         .unwrap();

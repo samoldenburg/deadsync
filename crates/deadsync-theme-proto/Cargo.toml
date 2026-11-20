@@ -1,0 +1,43 @@
+[package]
+name = "deadsync-theme-proto"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0"
+
+[dependencies]
+deadlib-assets = { path = "../deadlib-assets" }
+deadlib-present = { path = "../deadlib-present" }
+deadsync-assets = { path = "../deadsync-assets" }
+deadsync-chart = { path = "../deadsync-chart" }
+deadsync-online = { path = "../deadsync-online" }
+deadsync-profile = { path = "../deadsync-profile" }
+deadsync-score = { path = "../deadsync-score" }
+deadsync-simfile = { path = "../deadsync-simfile" }
+deadsync-input = { path = "../deadsync-input" }
+deadsync-theme = { path = "../deadsync-theme" }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+glam = "0.34.1"
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+ab_glyph = { version = "0.2.32", features = ["variable-fonts"] }
+ttf-parser = "0.25.1"
+deadlib-render = { path = "../deadlib-render" }
+deadsync-config = { path = "../deadsync-config" }
+deadsync-core = { path = "../deadsync-core" }
+# Lucide SVG rasterizer for `examples/bake_icons.rs`; no text or system fonts needed.
+resvg = { version = "0.45", default-features = false }
+
+[[example]]
+name = "bake_font"
+
+[[example]]
+name = "render_screen"
+
+[[example]]
+name = "bake_icons"
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }
+
+inline_always = "allow"

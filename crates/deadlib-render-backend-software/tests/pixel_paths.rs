@@ -180,6 +180,8 @@ mod backend {
                 half: &[],
                 width: 2,
                 height: 2,
+                chain: None,
+                next: None,
             };
             rasterize_triangle_tex_color(
                 &black_box(vertices[0]),

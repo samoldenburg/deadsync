@@ -199,6 +199,7 @@ fn textures(filter: SamplerFilter, wrap: SamplerWrap) -> Textures {
         opaque: false,
         yuv420: false,
         half_pixels: Vec::new(),
+        mip_chain: None,
     })
 }
 

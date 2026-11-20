@@ -71,6 +71,7 @@ fn texture(filter: SamplerFilter) -> Texture {
         opaque: false,
         yuv420: false,
         half_pixels: Vec::new(),
+        mip_chain: None,
     }
 }
 

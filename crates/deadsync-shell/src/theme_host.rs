@@ -1,0 +1,1354 @@
+//! Experimental host for themes other than Simply Love.
+//!
+//! `app::App` is written against the concrete Simply Love crate. This host is
+//! the minimum a different theme needs from the shell: a window, a renderer,
+//! the theme's asset manifest, logical input, and a frame loop that applies
+//! the theme's effects. Gameplay is the one screen the host owns itself
+//! (see `theme_host_gameplay`): a theme asks for a chart to be played and is
+//! told how the stage ended.
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use deadlib_assets::glyph_cache::{GlyphCache, GlyphCacheConfig};
+use deadlib_assets::{AssetManager, TextureAssetSpec};
+use deadlib_platform::frame_pacing::FrameWaitControl;
+use deadlib_platform::input::RawKeyboardEvent;
+use deadlib_present::actors::{Actor, RenderTarget};
+use deadlib_present::{compose, space};
+use deadlib_render::{Backend, create_backend, render_size_for_physical, render_size_for_window};
+use deadlib_render_core::{BackendType, PresentModePolicy};
+use deadsync_config as config;
+use deadsync_config::dirs::{AppDirs, AssetPaths};
+use deadsync_input::InputEvent;
+use deadsync_input::keymap::InputState;
+use deadsync_audio_stream::{AudioControl, MusicClock};
+use deadsync_profile::compat as profile;
+use deadsync_theme::{AudioCut, Theme, ThemeAssetManifest, ThemeEffect};
+use deadsync_theme_proto as proto;
+use log::{error, info, warn};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::Window;
+
+use crate::dynamic_media::DynamicMedia;
+use crate::graphics::{RendererStartupSettings, metrics_for_aspect, renderer_startup_config};
+use crate::input_backend::{InputBackendConfig, launch_input_backends};
+use crate::theme_host_gameplay::{
+    self as host_gameplay, GameplaySession, Outcome, SimplyLoveAssets,
+};
+pub use crate::theme_host_gameplay::{StageReport, UploadLine};
+use crate::window_state::{
+    apply_shell_surface_active, apply_shell_window_focus, apply_shell_window_occlusion,
+};
+use crate::{ShellState, UserEvent};
+
+const TEXT_LAYOUT_CACHE_LIMIT: usize = 1_024;
+/// Menu frames are clamped to this step; gameplay takes wall-clock time as `App` does.
+const MAX_MENU_FRAME_SECONDS: f32 = 0.1;
+/// Upload time per menu frame for Simply Love assets loading in the background.
+const ASSET_UPLOAD_BUDGET: Duration = Duration::from_millis(4);
+/// How long a menu frame may wait for glyphs its text needs from the glyph
+/// cache's worker. Glyphs not ready by then appear a frame or two later.
+const GLYPH_WAIT: Duration = Duration::from_millis(3);
+/// Set this environment variable (to anything but `0`) to log startup phases
+/// and, once a second during gameplay, frame timing against the song and
+/// audio clocks. Lines are logged as warnings so the default log level shows them.
+const TRACE_ENV: &str = "DEADSYNC_HOST_TRACE";
+
+fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os(TRACE_ENV).is_some_and(|value| value != "0"))
+}
+
+/// Log at warn level under [`TRACE_ENV`], at info level otherwise.
+pub(crate) fn host_log(args: std::fmt::Arguments<'_>) {
+    if trace_enabled() {
+        warn!("{args}");
+    } else {
+        info!("{args}");
+    }
+}
+
+/// Frame timing gathered for one [`TRACE_ENV`] line.
+struct GameplayTrace {
+    started: Instant,
+    window_start: Instant,
+    frames: u32,
+    dt_sum: f32,
+    dt_max: f32,
+}
+
+type Effect<T> = ThemeEffect<<T as Theme>::Screen, <T as Theme>::RuntimeRequest>;
+
+/// Services the host can perform for a theme.
+pub enum HostRequest {
+    ScanLibrary,
+    PlayMusic { path: PathBuf, cut: AudioCut },
+    StopMusic,
+    ShowMedia {
+        banner: Option<PathBuf>,
+        background: Option<PathBuf>,
+    },
+    /// Small versions of these images, for list rows. Answered one by one
+    /// with [`HostEvent::RowArt`] as each is ready.
+    RowArt { paths: Vec<PathBuf> },
+    /// Play one chart of a scanned song with the active profile's options.
+    StartGameplay { simfile: PathBuf, chart_hash: String },
+    /// Development: play the profile's last played chart. Never saves or
+    /// submits a score.
+    StartLastPlayed,
+}
+
+/// Results the host reports back to a theme.
+pub enum HostEvent {
+    ScanProgress {
+        done: usize,
+        total: usize,
+        label: String,
+    },
+    LibraryReady,
+    /// Banner texture for the artwork last requested; `None` when absent or unreadable.
+    Media { banner: Option<Arc<str>> },
+    /// Scene art made from the requested artwork, with an accent colour
+    /// taken from it. Arrives later than `Media`; all `None` if unusable.
+    /// `key` is the softened full-bleed backdrop and `glass` a heavily
+    /// blurred copy with the same framing for frosted panels (see
+    /// [`proto::frost`]); each alternates between two textures so a theme
+    /// can crossfade from the previous pair.
+    Backdrop {
+        key: Option<Arc<str>>,
+        glass: Option<Arc<str>>,
+        accent: Option<[f32; 3]>,
+    },
+    /// A row thumbnail is ready under `key`. Keys are reused, so a later
+    /// event with the same key replaces what it showed. `size` is the
+    /// thumbnail's size in pixels: the source's aspect, at no more than
+    /// its own resolution, so a theme can lay it out without stretching.
+    RowArt { path: PathBuf, key: Arc<str>, size: (u32, u32) },
+    /// Host-owned gameplay ended with a result, passed or failed.
+    StageFinished(StageReport),
+    /// Host-owned gameplay was backed out of or could not start.
+    StageCancelled,
+    /// Save and upload status of the last finished stage changed.
+    UploadStatus(Vec<UploadLine>),
+}
+
+/// Row thumbnails live in a fixed ring of textures; the oldest is reused.
+const THUMB_SLOTS: usize = 48;
+/// Thumbnails keep their source's aspect and fit inside this box, which is
+/// about a selected list row's height in device pixels at 4K. A standard
+/// banner (2.56:1) fills it: 48 slots of these are about 25 MB.
+const THUMB_BOX: (u32, u32) = (576, 224);
+
+/// A decoded row thumbnail and the image it was made from.
+type Thumb = (PathBuf, image::RgbaImage);
+
+/// `path` decoded and shrunk to fit [`THUMB_BOX`], keeping its aspect.
+/// Smaller art is kept as it is: enlarging it here would only blur it.
+fn thumbnail(path: &std::path::Path) -> Option<image::RgbaImage> {
+    let source = image::open(path).ok()?.to_rgba8();
+    let (w, h) = source.dimensions();
+    let scale = (THUMB_BOX.0 as f32 / w as f32).min(THUMB_BOX.1 as f32 / h as f32);
+    if scale >= 1.0 {
+        return Some(source);
+    }
+    let (tw, th) = (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1));
+    Some(image::imageops::resize(&source, tw, th, image::imageops::FilterType::CatmullRom))
+}
+
+/// Scene art alternates between two textures so a theme can crossfade.
+const BACKDROP_KEYS: [&str; 2] = ["host/backdrop/0", "host/backdrop/1"];
+/// The frosted-glass copy of the scene art, in the same slot as its backdrop.
+const GLASS_KEYS: [&str; 2] = ["host/backdrop-glass/0", "host/backdrop-glass/1"];
+const BACKDROP_SIZE: (u32, u32) = (1280, 720);
+
+/// Scene art ready to upload: softened and glass copies, and its accent.
+struct SceneArt {
+    frosted: proto::frost::Frosted,
+    accent: Option<[f32; 3]>,
+}
+
+/// Everything done to a background before it reaches the main thread:
+/// decode, crop, accent and both blurs. Tens of milliseconds; off-thread.
+fn prepare_scene(path: &std::path::Path) -> Option<SceneArt> {
+    let scene = scene_art(path)?;
+    let accent = accent_of(&image::imageops::thumbnail(&scene, 64, 36));
+    Some(SceneArt { frosted: proto::frost::frost(&scene), accent })
+}
+
+/// Decode `path` and crop it to the canvas shape, capped at 720p so the
+/// upload stays cheap. Themes show it full-bleed behind their UI.
+fn scene_art(path: &std::path::Path) -> Option<image::RgbaImage> {
+    let source = image::open(path).ok()?.to_rgba8();
+    let (w, h) = source.dimensions();
+    let (tw, th) = BACKDROP_SIZE;
+    let crop_w = w.min(h * tw / th).max(1);
+    let crop_h = h.min(w * th / tw).max(1);
+    let cropped =
+        image::imageops::crop_imm(&source, (w - crop_w) / 2, (h - crop_h) / 2, crop_w, crop_h)
+            .to_image();
+    // Banners and other small art look crude stretched to the screen, so
+    // those become a soft wash of their colours instead.
+    if crop_h < 360 || w * 20 > h * 37 {
+        let small =
+            image::imageops::resize(&cropped, 96, 54, image::imageops::FilterType::Triangle);
+        return Some(image::imageops::blur(&small, 3.0));
+    }
+    if crop_h <= th {
+        return Some(cropped);
+    }
+    Some(image::imageops::resize(&cropped, tw, th, image::imageops::FilterType::Triangle))
+}
+
+/// A vivid colour representative of `image`, or `None` for near-grey art.
+fn accent_of(image: &image::RgbaImage) -> Option<[f32; 3]> {
+    let (mut sum, mut total) = ([0.0_f32; 3], 0.0_f32);
+    for pixel in image.pixels() {
+        let rgb = [0, 1, 2].map(|i| f32::from(pixel.0[i]) / 255.0);
+        let max = rgb[0].max(rgb[1]).max(rgb[2]);
+        let min = rgb[0].min(rgb[1]).min(rgb[2]);
+        let weight = (max - min).powi(2) * max;
+        for i in 0..3 {
+            sum[i] += rgb[i] * weight;
+        }
+        total += weight;
+    }
+    if total / (image.width() * image.height()) as f32 <= 0.004 {
+        return None;
+    }
+    let mean = sum.map(|c| c / total);
+    // Stretch to full brightness and lift the darkest channel only part of
+    // the way, keeping the hue while staying readable on a dark surface.
+    let max = mean[0].max(mean[1]).max(mean[2]).max(1e-3);
+    let min = mean[0].min(mean[1]).min(mean[2]) / max;
+    let floor = 0.38;
+    Some(mean.map(|c| {
+        let unit = c / max;
+        if min < floor { floor + (unit - min) / (1.0 - min).max(1e-3) * (1.0 - floor) } else { unit }
+    }))
+}
+
+enum ScanMessage {
+    Progress {
+        done: usize,
+        total: usize,
+        label: String,
+    },
+    Done,
+}
+
+/// What the shell needs from a theme in order to run it.
+pub trait HostedTheme: Theme {
+    type State;
+
+    const CLEAR_COLOR: [f32; 4];
+    const INITIAL_SCREEN: Self::Screen;
+
+    /// Resolve a screen id (see [`Theme::screen_id`]) for `--theme name:Screen`.
+    fn screen_named(id: &str) -> Option<Self::Screen>;
+    fn asset_manifest() -> ThemeAssetManifest<impl Iterator<Item = TextureAssetSpec>>;
+    /// Textures the theme draws in code; uploaded before the first frame.
+    fn generated_textures() -> Vec<(&'static str, image::RgbaImage)>;
+    fn init() -> Self::State;
+    fn enter(state: &mut Self::State, screen: Self::Screen) -> Effect<Self>;
+    fn host_request(request: Self::RuntimeRequest) -> HostRequest;
+    fn host_event(state: &mut Self::State, event: HostEvent) -> Effect<Self>;
+    fn update(state: &mut Self::State, screen: Self::Screen, dt: f32) -> Effect<Self>;
+    fn handle_input(state: &mut Self::State, screen: Self::Screen, ev: &InputEvent)
+    -> Effect<Self>;
+    fn pointer(state: &mut Self::State, screen: Self::Screen, event: PointerEvent)
+    -> Effect<Self>;
+    fn push_actors(state: &Self::State, screen: Self::Screen, actors: &mut Vec<Actor>);
+    /// Whether the renderer draws offscreen render targets for this theme
+    /// (see [`theme_render_targets_supported`]); told once graphics are up.
+    fn set_render_targets(_state: &mut Self::State, _supported: bool) {}
+    /// Offscreen passes drawn before the frame's actors, in order. Only
+    /// asked for once [`Self::set_render_targets`] reported support.
+    fn push_render_targets(_state: &Self::State, _screen: Self::Screen, _out: &mut Vec<RenderTarget>) {}
+    /// Fonts to fill in at run time with glyphs their sheets lack; see
+    /// [`deadlib_assets::glyph_cache`].
+    fn glyph_cache() -> Option<GlyphCacheConfig> {
+        None
+    }
+    /// Text to rasterise ahead of need once the library scan is done.
+    fn prewarm_text(_state: &Self::State) -> String {
+        String::new()
+    }
+}
+
+/// Mouse input for a theme, with positions in canvas pixels.
+#[derive(Clone, Copy)]
+pub enum PointerEvent {
+    Move { x: f32, y: f32 },
+    Press,
+    Release,
+    Scroll(f32),
+}
+
+impl HostedTheme for proto::ProtoTheme {
+    type State = proto::State;
+
+    const CLEAR_COLOR: [f32; 4] = proto::CLEAR_COLOR;
+    const INITIAL_SCREEN: Self::Screen = proto::INITIAL_SCREEN;
+
+    fn screen_named(id: &str) -> Option<Self::Screen> {
+        proto::SCREENS
+            .into_iter()
+            .find(|screen| Self::screen_id(*screen).as_str().eq_ignore_ascii_case(id))
+    }
+    fn asset_manifest() -> ThemeAssetManifest<impl Iterator<Item = TextureAssetSpec>> {
+        proto::asset_manifest()
+    }
+    fn generated_textures() -> Vec<(&'static str, image::RgbaImage)> {
+        proto::generated_textures()
+    }
+    fn glyph_cache() -> Option<GlyphCacheConfig> {
+        Some(proto::glyph_cache_config())
+    }
+    fn prewarm_text(_state: &Self::State) -> String {
+        proto::prewarm_text()
+    }
+    fn init() -> Self::State {
+        proto::init()
+    }
+    fn enter(state: &mut Self::State, screen: Self::Screen) -> Effect<Self> {
+        proto::enter(state, screen)
+    }
+    fn host_request(request: Self::RuntimeRequest) -> HostRequest {
+        use proto::ProtoRuntimeRequest as R;
+        match request {
+            R::ScanLibrary => HostRequest::ScanLibrary,
+            R::PlayMusic { path, cut } => HostRequest::PlayMusic { path, cut },
+            R::StopMusic => HostRequest::StopMusic,
+            R::ShowMedia { banner, background } => HostRequest::ShowMedia { banner, background },
+            R::RowArt { paths } => HostRequest::RowArt { paths },
+            R::StartGameplay { simfile, chart_hash } => {
+                HostRequest::StartGameplay { simfile, chart_hash }
+            }
+            R::StartLastPlayed => HostRequest::StartLastPlayed,
+        }
+    }
+    fn host_event(state: &mut Self::State, event: HostEvent) -> Effect<Self> {
+        match event {
+            HostEvent::ScanProgress { done, total, label } => {
+                proto::scan_progress(state, done, total, label);
+            }
+            HostEvent::LibraryReady => proto::library_ready(state),
+            HostEvent::Media { banner } => proto::media_ready(state, banner),
+            HostEvent::Backdrop { key, glass, accent } => {
+                proto::backdrop_ready(state, key, glass, accent);
+            }
+            HostEvent::RowArt { path, key, size } => proto::row_art_ready(state, path, key, size),
+            HostEvent::StageFinished(report) => {
+                return proto::stage_finished(
+                    state,
+                    proto::StageReport {
+                        title: report.title,
+                        artist: report.artist,
+                        difficulty: report.difficulty,
+                        meter: report.meter,
+                        score_percent: report.score_percent,
+                        ex_percent: report.ex_percent,
+                        failed: report.failed,
+                        counts: report.counts,
+                        uploads: report.uploads,
+                    },
+                );
+            }
+            HostEvent::StageCancelled => return proto::stage_cancelled(state),
+            HostEvent::UploadStatus(uploads) => proto::upload_status(state, uploads),
+        }
+        ThemeEffect::None
+    }
+    fn update(state: &mut Self::State, screen: Self::Screen, dt: f32) -> Effect<Self> {
+        proto::update(state, screen, dt)
+    }
+    fn handle_input(
+        state: &mut Self::State,
+        screen: Self::Screen,
+        ev: &InputEvent,
+    ) -> Effect<Self> {
+        proto::handle_input(state, screen, ev)
+    }
+    fn pointer(
+        state: &mut Self::State,
+        screen: Self::Screen,
+        event: PointerEvent,
+    ) -> Effect<Self> {
+        let event = match event {
+            PointerEvent::Move { x, y } => proto::Pointer::Move { x, y },
+            PointerEvent::Press => proto::Pointer::Press,
+            PointerEvent::Release => proto::Pointer::Release,
+            PointerEvent::Scroll(lines) => proto::Pointer::Scroll(lines),
+        };
+        proto::pointer(state, screen, event)
+    }
+    fn push_actors(state: &Self::State, screen: Self::Screen, actors: &mut Vec<Actor>) {
+        proto::push_actors(state, screen, actors);
+    }
+    fn set_render_targets(state: &mut Self::State, supported: bool) {
+        proto::set_render_targets(state, supported);
+    }
+    fn push_render_targets(state: &Self::State, screen: Self::Screen, out: &mut Vec<RenderTarget>) {
+        proto::push_render_targets(state, screen, out);
+    }
+}
+
+/// Whether hosted themes get offscreen render targets on `backend`.
+///
+/// Every backend draws them (song Lua's ActorFrameTextures), but themes'
+/// menu targets (RGBA16F, rebuilt every frame) are only verified on OpenGL
+/// and the software renderer so far; elsewhere themes keep their fallbacks.
+/// To be replaced by the backend's capability query once it exists.
+#[must_use]
+pub const fn theme_render_targets_supported(backend: BackendType) -> bool {
+    matches!(backend, BackendType::OpenGL | BackendType::Software)
+}
+
+/// The theme named by `--theme <name>` or `--theme=<name>`, if any.
+#[must_use]
+pub fn requested_theme(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--theme" {
+            return args.next().map(String::as_str);
+        }
+        if let Some(name) = arg.strip_prefix("--theme=") {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Run the named theme in place of the default application.
+///
+/// # Errors
+/// Returns an error for an unknown theme name or if the window, renderer, or
+/// event loop fails.
+pub fn run(
+    name: &str,
+    dirs: &AppDirs,
+    audio: AudioControl,
+    music_clock: MusicClock,
+) -> Result<(), Box<dyn Error>> {
+    // `name:Screen` starts on a specific screen, for development.
+    let (name, screen) = name.split_once(':').map_or((name, None), |(n, s)| (n, Some(s)));
+    if name.eq_ignore_ascii_case(proto::NAME) {
+        run_theme::<proto::ProtoTheme>(dirs, audio, music_clock, screen)
+    } else {
+        Err(format!("unknown theme '{name}' (available: {})", proto::NAME).into())
+    }
+}
+
+/// Start a one-player singles session on the machine's default P1 profile.
+/// Local score saving and online submission both key off this activation.
+fn activate_default_profile() {
+    profile::set_session_play_style(deadsync_profile::PlayStyle::Single);
+    profile::set_session_player_side(deadsync_profile::PlayerSide::P1);
+    profile::set_session_joined(true, false);
+    let (p1, _) = config::runtime::default_profiles();
+    let p1 = p1.map_or(deadsync_profile::ActiveProfile::Guest, |id| {
+        deadsync_profile::ActiveProfile::Local { id }
+    });
+    let [active, _] = profile::set_active_profiles(p1, deadsync_profile::ActiveProfile::Guest);
+    info!("Theme host: active profile '{}'", active.display_name);
+}
+
+fn run_theme<T: HostedTheme>(
+    dirs: &AppDirs,
+    audio: AudioControl,
+    music_clock: MusicClock,
+    start_screen: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let cfg = config::runtime::get();
+    activate_default_profile();
+    let screen = match start_screen {
+        Some(id) => T::screen_named(id).ok_or_else(|| format!("unknown screen '{id}'"))?,
+        None => T::INITIAL_SCREEN,
+    };
+    let event_loop: EventLoop<UserEvent> = EventLoop::<UserEvent>::with_user_event().build()?;
+    let (smx_p1_serial, smx_p2_serial) = config::runtime::smx_pad_assignment();
+    launch_input_backends(
+        event_loop.create_proxy(),
+        InputBackendConfig {
+            data_dir: dirs.data_dir.clone(),
+            #[cfg(target_os = "windows")]
+            windows_pad_backend: cfg.windows_gamepad_backend,
+            smx_input: cfg.smx_input,
+            smx_p1_serial,
+            smx_p2_serial,
+        },
+    );
+    let now = Instant::now();
+    let (backdrop_tx, backdrop_rx) = channel();
+    // The same roots `app::init_paths` installed for `deadsync_assets`.
+    let asset_paths = dirs.asset_paths(std::env::current_dir().ok().as_deref());
+    let mut host = Host::<T> {
+        shell: ShellState::new(&cfg, 0),
+        input: deadsync_input::with_keymap(|km| InputState::new(km, cfg.input_debounce_seconds)),
+        assets: AssetManager::new(),
+        glyphs: None,
+        media: DynamicMedia::new(),
+        audio,
+        music_clock,
+        gameplay: None,
+        trace: None,
+        simply_love: None,
+        simply_love_paths: Some(asset_paths),
+        uploads: None,
+        songs_root: dirs.songs_dir(),
+        scan: None,
+        library_loaded: false,
+        last_played_pending: false,
+        backdrop_tx,
+        backdrop_rx,
+        backdrop_request: 0,
+        backdrop_slot: 0,
+        thumb_channel: channel(),
+        thumb_next: 0,
+        window: None,
+        backend: None,
+        backend_type: cfg.video_renderer,
+        focused: false,
+        screen,
+        state: T::init(),
+        actors: Vec::with_capacity(256),
+        text_cache: compose::TextLayoutCache::new(TEXT_LAYOUT_CACHE_LIMIT),
+        scratch: compose::ComposeScratch::default(),
+        render_targets: Vec::new(),
+        launched: now,
+        first_frame_drawn: false,
+        started: now,
+        last_frame: now,
+    };
+    event_loop.run_app(&mut host)?;
+    Ok(())
+}
+
+struct Host<T: HostedTheme> {
+    shell: ShellState,
+    input: InputState,
+    assets: AssetManager,
+    /// Glyphs the theme's font sheets lack, made as its text needs them.
+    glyphs: Option<GlyphCache>,
+    media: DynamicMedia,
+    audio: AudioControl,
+    music_clock: MusicClock,
+    /// While set, gameplay replaces the theme's screen for input, update and draw.
+    gameplay: Option<GameplaySession>,
+    trace: Option<GameplayTrace>,
+    /// Simply Love's gameplay assets, loading in the background.
+    simply_love: Option<SimplyLoveAssets>,
+    /// Where to load them from, until that load starts after the first frame.
+    simply_love_paths: Option<AssetPaths>,
+    /// Save and upload status of the last finished stage, until the theme navigates on.
+    uploads: Option<host_gameplay::UploadWatch>,
+    songs_root: PathBuf,
+    scan: Option<Receiver<ScanMessage>>,
+    library_loaded: bool,
+    /// A `StartLastPlayed` request is waiting for the library scan.
+    last_played_pending: bool,
+    backdrop_tx: Sender<(u64, Option<SceneArt>)>,
+    backdrop_rx: Receiver<(u64, Option<SceneArt>)>,
+    /// Identifies the newest backdrop request; older results are dropped.
+    backdrop_request: u64,
+    backdrop_slot: usize,
+    thumb_channel: (Sender<Thumb>, Receiver<Thumb>),
+    thumb_next: usize,
+    window: Option<Arc<Window>>,
+    backend: Option<Backend>,
+    backend_type: BackendType,
+    focused: bool,
+    screen: T::Screen,
+    state: T::State,
+    actors: Vec<Actor>,
+    render_targets: Vec<RenderTarget>,
+    text_cache: compose::TextLayoutCache,
+    scratch: compose::ComposeScratch,
+    launched: Instant,
+    first_frame_drawn: bool,
+    started: Instant,
+    last_frame: Instant,
+}
+
+impl<T: HostedTheme> Host<T> {
+    fn init_graphics(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
+        let cfg = config::runtime::get();
+        let startup = renderer_startup_config(
+            &mut self.shell,
+            RendererStartupSettings {
+                backend_type: cfg.video_renderer,
+                high_dpi: cfg.high_dpi,
+                fallback_fullscreen_type: cfg.fullscreen_type,
+                // Themes on this host take mouse input, so the pointer stays visible.
+                hide_cursor: false,
+                gfx_debug_enabled: cfg.gfx_debug,
+                software_renderer_threads: cfg.software_renderer_threads,
+            },
+        );
+        let setup = crate::window::create_app_window(
+            event_loop,
+            startup.window,
+            &mut self.shell.fullscreen_state,
+        )?;
+        self.shell.display_monitor = setup.monitor;
+        let window = setup.window;
+        let renderer = startup.renderer;
+        self.backend_type = renderer.backend_type;
+        T::set_render_targets(&mut self.state, theme_render_targets_supported(self.backend_type));
+        let phase = Instant::now();
+
+        let size = render_size_for_window(&window, renderer.backend_type, renderer.high_dpi);
+        let metrics = metrics_for_aspect(renderer.display_aspect_ratio);
+        space::set_current_window_px(size.width, size.height);
+        space::set_current_metrics(metrics);
+        let mut backend = create_backend(
+            renderer.backend_type,
+            window.clone(),
+            metrics.projection(),
+            renderer.vsync_enabled,
+            renderer.present_mode_policy,
+            renderer.gfx_debug_enabled,
+            renderer.high_dpi,
+        )?;
+        let window_ms = phase.elapsed().as_secs_f64() * 1000.0;
+        let phase = Instant::now();
+        // Only what the theme's first frame draws; Simply Love's gameplay
+        // assets follow in the background once that frame is up.
+        if let Some(paths) = &self.simply_love_paths {
+            host_gameplay::load_first_frame_assets(
+                &mut self.assets,
+                &mut backend,
+                paths,
+                T::asset_manifest(),
+            )?;
+        }
+        let assets_ms = phase.elapsed().as_secs_f64() * 1000.0;
+        let phase = Instant::now();
+        for (key, image) in T::generated_textures() {
+            self.assets.update_texture_for_key(&mut backend, key, &image)?;
+        }
+        host_log(format_args!(
+            "Theme host startup: window+renderer {window_ms:.0} ms, theme assets {assets_ms:.0} ms, generated textures {:.0} ms, {:.0} ms since launch",
+            phase.elapsed().as_secs_f64() * 1000.0,
+            self.launched.elapsed().as_secs_f64() * 1000.0
+        ));
+        self.shell.metrics = metrics;
+        self.glyphs = T::glyph_cache().map(GlyphCache::new);
+
+        window.set_visible(true);
+        let focused = window.has_focus()
+            || deadlib_platform::window_focus::focus_unmanaged_startup_window(&window);
+        self.set_focused(focused);
+        let now = Instant::now();
+        self.started = now;
+        self.last_frame = now;
+        self.shell.reset_frame_clock(now);
+        self.shell.note_redraw_requested(now, "startup");
+        window.request_redraw();
+        self.window = Some(window);
+        self.backend = Some(backend);
+        let effect = T::enter(&mut self.state, self.screen);
+        self.apply(effect, event_loop);
+        info!(
+            "Theme host started on screen {}",
+            T::screen_id(self.screen).as_str()
+        );
+        Ok(())
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        deadlib_input_native::set_raw_keyboard_window_focused(focused);
+        let plan = apply_shell_window_focus(&mut self.shell, focused, Instant::now());
+        if !focused {
+            self.input.clear();
+        }
+        self.sync_input_capture();
+        if let Some(reason) = plan.redraw_reason {
+            self.request_redraw(reason);
+        }
+    }
+
+    fn request_redraw(&mut self, reason: &'static str) {
+        if let Some(window) = &self.window
+            && !self.shell.redraw_pending()
+        {
+            self.shell.note_redraw_requested(Instant::now(), reason);
+            window.request_redraw();
+        }
+    }
+
+    /// As `App::apply_present_back_pressure`.
+    fn present_back_pressure(&self) -> bool {
+        if self.shell.vsync_enabled {
+            return false;
+        }
+        if cfg!(target_os = "macos") && self.backend_type == BackendType::OpenGL {
+            return true;
+        }
+        self.shell.present_mode_policy == PresentModePolicy::Mailbox
+    }
+
+    /// Gameplay keeps foreground pacing while unfocused, as in `App`; menus
+    /// and an occluded or minimised window drop to the background rate.
+    fn frame_interval_state(&self) -> deadlib_platform::frame_pacing::FrameIntervalState {
+        self.shell
+            .frame_loop
+            .interval_state(self.shell.vsync_enabled, self.gameplay.is_none())
+    }
+
+    /// Windows only suppresses legacy key messages during gameplay, as
+    /// `App::sync_gameplay_input_capture` does; elsewhere capture is untouched.
+    fn sync_input_capture(&self) {
+        if cfg!(windows) {
+            deadlib_input_native::set_raw_keyboard_capture_enabled(
+                self.focused && self.gameplay.is_some(),
+            );
+        }
+    }
+
+    fn apply(&mut self, effect: Effect<T>, event_loop: &ActiveEventLoop) {
+        match effect {
+            ThemeEffect::None => {}
+            ThemeEffect::Batch(effects) => {
+                for effect in effects {
+                    self.apply(effect, event_loop);
+                }
+            }
+            ThemeEffect::Navigate(screen) | ThemeEffect::NavigateNoFade(screen) => {
+                info!(
+                    "Theme host: {} -> {}",
+                    T::screen_id(self.screen).as_str(),
+                    T::screen_id(screen).as_str()
+                );
+                self.uploads = None;
+                self.last_played_pending = false;
+                self.screen = screen;
+                let effect = T::enter(&mut self.state, screen);
+                self.apply(effect, event_loop);
+            }
+            ThemeEffect::Exit | ThemeEffect::Shutdown => {
+                self.audio.stop_music();
+                event_loop.exit();
+            }
+            ThemeEffect::Runtime(request) => self.serve(T::host_request(request), event_loop),
+        }
+    }
+
+    fn notify(&mut self, event: HostEvent, event_loop: &ActiveEventLoop) {
+        let effect = T::host_event(&mut self.state, event);
+        self.apply(effect, event_loop);
+    }
+
+    fn serve(&mut self, request: HostRequest, event_loop: &ActiveEventLoop) {
+        match request {
+            HostRequest::ScanLibrary => self.start_scan(),
+            HostRequest::PlayMusic { path, cut } => self.audio.play_music(
+                path,
+                deadlib_audio::stream::Cut {
+                    start_sec: cut.start_sec,
+                    length_sec: cut.length_sec,
+                    fade_in_sec: cut.fade_in_sec,
+                    fade_out_sec: cut.fade_out_sec,
+                },
+                true,
+                1.0,
+            ),
+            HostRequest::StopMusic => self.audio.stop_music(),
+            HostRequest::ShowMedia { banner, background } => {
+                let Some(backend) = self.backend.as_mut() else {
+                    return;
+                };
+                // The media service answers with Simply Love's fallback key
+                // when there is nothing to show; report that as absent.
+                let key = self.media.set_banner(&mut self.assets, backend, banner);
+                let banner = (key.as_ref() != "banner1.png").then_some(key);
+                self.notify(HostEvent::Media { banner }, event_loop);
+
+                // Decoding and blurring a full-size background takes long
+                // enough to hitch a frame, so it happens off-thread.
+                self.backdrop_request += 1;
+                let request = self.backdrop_request;
+                let tx = self.backdrop_tx.clone();
+                match background {
+                    Some(path) => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send((request, prepare_scene(&path)));
+                        });
+                    }
+                    None => {
+                        let _ = tx.send((request, None));
+                    }
+                }
+            }
+            HostRequest::RowArt { paths } => {
+                let tx = self.thumb_channel.0.clone();
+                std::thread::spawn(move || {
+                    for path in paths {
+                        if let Some(image) = thumbnail(&path)
+                            && tx.send((path, image)).is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+            HostRequest::StartGameplay { simfile, chart_hash } => {
+                match host_gameplay::find_song(&simfile) {
+                    // The only place a score may be recorded from: a song
+                    // the player chose and started.
+                    Some(song) => self.start_gameplay(&song, &chart_hash, true, event_loop),
+                    None => {
+                        error!("Theme host: '{}' is not in the library", simfile.display());
+                        self.cancel_stage(event_loop);
+                    }
+                }
+            }
+            HostRequest::StartLastPlayed => {
+                if self.library_loaded {
+                    self.start_last_played(event_loop);
+                } else {
+                    self.last_played_pending = true;
+                    self.start_scan();
+                }
+            }
+        }
+    }
+
+    fn start_last_played(&mut self, event_loop: &ActiveEventLoop) {
+        match host_gameplay::last_played_or_first() {
+            Some((song, chart_hash)) => self.start_gameplay(&song, &chart_hash, false, event_loop),
+            None => {
+                error!("Theme host: the library has no chart to play");
+                self.cancel_stage(event_loop);
+            }
+        }
+    }
+
+    /// A stage could not start: leave audio stopped and tell the theme.
+    fn cancel_stage(&mut self, event_loop: &ActiveEventLoop) {
+        self.audio.stop_music();
+        self.notify(HostEvent::StageCancelled, event_loop);
+    }
+
+    fn start_gameplay(
+        &mut self,
+        song: &Arc<deadsync_chart::SongData>,
+        chart_hash: &str,
+        submit_scores: bool,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let Some(backend) = self.backend.as_mut() else {
+            self.cancel_stage(event_loop);
+            return;
+        };
+        // Gameplay draws with Simply Love's assets; wait for any still loading.
+        if let Some(loader) = self
+            .simply_love
+            .take()
+            .or_else(|| self.simply_love_paths.take().map(SimplyLoveAssets::spawn))
+        {
+            loader.finish(&mut self.assets, backend, &mut self.media);
+        }
+        self.uploads = None;
+        let started = Instant::now();
+        match GameplaySession::start(
+            song,
+            chart_hash,
+            submit_scores,
+            &self.shell.metrics,
+            &mut self.assets,
+            backend,
+            &mut self.media,
+            &mut self.audio,
+            &mut self.music_clock,
+        ) {
+            Ok(session) => {
+                self.gameplay = Some(session);
+                self.sync_input_capture();
+                if let Some(window) = &self.window {
+                    window.set_cursor_visible(false);
+                }
+                let now = Instant::now();
+                host_log(format_args!(
+                    "Theme host: gameplay ready in {:.0} ms",
+                    now.duration_since(started).as_secs_f64() * 1000.0
+                ));
+                self.trace = trace_enabled().then_some(GameplayTrace {
+                    started: now,
+                    window_start: now,
+                    frames: 0,
+                    dt_sum: 0.0,
+                    dt_max: 0.0,
+                });
+                // Loading time is not gameplay time, as in `App::poll_pending_gameplay_init`.
+                self.last_frame = now;
+            }
+            Err(e) => {
+                error!("Theme host: cannot start '{}': {e}", song.title);
+                self.cancel_stage(event_loop);
+            }
+        }
+    }
+
+    /// Close gameplay after it reported `outcome` and tell the theme.
+    fn end_gameplay(&mut self, outcome: Outcome, event_loop: &ActiveEventLoop) {
+        let (Some(session), Some(backend)) = (self.gameplay.take(), self.backend.as_mut()) else {
+            return;
+        };
+        let finished =
+            session.finish(outcome, &mut self.assets, backend, &mut self.media, &mut self.audio);
+        self.sync_input_capture();
+        self.trace = None;
+        if let Some(window) = &self.window {
+            window.set_cursor_visible(true);
+        }
+        match finished {
+            Some((report, uploads)) => {
+                self.notify(HostEvent::StageFinished(report), event_loop);
+                self.uploads = Some(uploads);
+            }
+            None => self.notify(HostEvent::StageCancelled, event_loop),
+        }
+    }
+
+    fn poll_uploads(&mut self, now: Instant, event_loop: &ActiveEventLoop) {
+        if let Some(lines) = self.uploads.as_mut().and_then(|uploads| uploads.poll(now)) {
+            self.notify(HostEvent::UploadStatus(lines), event_loop);
+        }
+    }
+
+    fn poll_thumbs(&mut self, event_loop: &ActiveEventLoop) {
+        // A few uploads per frame keeps a burst of arrivals from hitching.
+        for _ in 0..4 {
+            let Ok((path, image)) = self.thumb_channel.1.try_recv() else {
+                return;
+            };
+            let Some(backend) = self.backend.as_mut() else {
+                return;
+            };
+            let key = format!("host/thumb/{}", self.thumb_next);
+            self.thumb_next = (self.thumb_next + 1) % THUMB_SLOTS;
+            if self.assets.update_texture_for_key(backend, &key, &image).is_ok() {
+                let size = image.dimensions();
+                self.notify(HostEvent::RowArt { path, key: Arc::from(key), size }, event_loop);
+            }
+        }
+    }
+
+    fn poll_backdrop(&mut self, event_loop: &ActiveEventLoop) {
+        while let Ok((request, art)) = self.backdrop_rx.try_recv() {
+            if request != self.backdrop_request {
+                continue;
+            }
+            let (Some(art), Some(backend)) = (art, self.backend.as_mut()) else {
+                self.notify(HostEvent::Backdrop { key: None, glass: None, accent: None }, event_loop);
+                continue;
+            };
+            // Both images are small (at most 640x360 and 160x90), so the
+            // uploads cost well under a millisecond.
+            self.backdrop_slot ^= 1;
+            let (key, glass_key) = (BACKDROP_KEYS[self.backdrop_slot], GLASS_KEYS[self.backdrop_slot]);
+            if let Err(e) = self.assets.update_texture_for_key(backend, key, &art.frosted.calm) {
+                error!("Failed to upload backdrop: {e}");
+                continue;
+            }
+            let glass = match self.assets.update_texture_for_key(backend, glass_key, &art.frosted.glass) {
+                Ok(()) => Some(Arc::from(glass_key)),
+                Err(e) => {
+                    error!("Failed to upload backdrop glass: {e}");
+                    None
+                }
+            };
+            self.notify(
+                HostEvent::Backdrop { key: Some(Arc::from(key)), glass, accent: art.accent },
+                event_loop,
+            );
+        }
+    }
+
+    fn start_scan(&mut self) {
+        if self.scan.is_some() {
+            return;
+        }
+        let (tx, rx) = sync_channel(64);
+        let songs_root = self.songs_root.clone();
+        std::thread::spawn(move || {
+            let mut last_sent = Instant::now();
+            let mut on_song = |done: usize, total: usize, pack: &str, song: &str| {
+                if done != total && last_sent.elapsed() < Duration::from_millis(33) {
+                    return;
+                }
+                last_sent = Instant::now();
+                let _ = tx.try_send(ScanMessage::Progress {
+                    done,
+                    total,
+                    label: format!("{pack} / {song}"),
+                });
+            };
+            deadsync_simfile::app_runtime::scan_and_load_songs_with_progress_counts(
+                &songs_root,
+                deadsync_simfile::scan::SongScanMode::Startup,
+                &mut on_song,
+            );
+            let _ = tx.send(ScanMessage::Done);
+        });
+        self.scan = Some(rx);
+    }
+
+    fn poll_scan(&mut self, event_loop: &ActiveEventLoop) {
+        let mut done = false;
+        while let Some(message) = self.scan.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            match message {
+                ScanMessage::Progress { done, total, label } => {
+                    self.notify(HostEvent::ScanProgress { done, total, label }, event_loop);
+                }
+                ScanMessage::Done => done = true,
+            }
+        }
+        if done {
+            self.scan = None;
+            self.library_loaded = true;
+            self.notify(HostEvent::LibraryReady, event_loop);
+            if let Some(glyphs) = &mut self.glyphs {
+                let text = T::prewarm_text(&self.state);
+                glyphs.set_prewarm_text(&self.assets, &text);
+            }
+            if std::mem::take(&mut self.last_played_pending) {
+                self.start_last_played(event_loop);
+            }
+        }
+    }
+
+    /// Themes get the mouse on their own screens; gameplay ignores it.
+    fn pointer(&mut self, event: PointerEvent, event_loop: &ActiveEventLoop) {
+        if self.gameplay.is_none() {
+            let effect = T::pointer(&mut self.state, self.screen, event);
+            self.apply(effect, event_loop);
+        }
+    }
+
+    fn dispatch(&mut self, events: impl Iterator<Item = InputEvent>, event_loop: &ActiveEventLoop) {
+        for ev in events {
+            let in_gameplay = self.gameplay.is_some();
+            if let Some(session) = &mut self.gameplay {
+                let physical = self.input.physical_input(&ev);
+                let outcome =
+                    session.handle_input(&ev, physical, &mut self.audio, &mut self.music_clock);
+                if outcome != Outcome::Running {
+                    self.end_gameplay(outcome, event_loop);
+                }
+            } else {
+                let effect = T::handle_input(&mut self.state, self.screen, &ev);
+                self.apply(effect, event_loop);
+            }
+            // One physical press must not act on both gameplay and the theme.
+            if in_gameplay != self.gameplay.is_some() {
+                break;
+            }
+        }
+    }
+
+    fn key(&mut self, raw: RawKeyboardEvent, event_loop: &ActiveEventLoop) {
+        if !self.focused {
+            return;
+        }
+        let key = self.input.key_event(raw);
+        let events = self.input.map_key(key, Instant::now);
+        self.dispatch(events, event_loop);
+    }
+
+    /// One update and, unless the window cannot be seen, one draw. Like
+    /// `App::run_frame`, this runs once per delivered redraw.
+    fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        self.poll_scan(event_loop);
+        self.poll_backdrop(event_loop);
+        self.poll_thumbs(event_loop);
+        self.poll_uploads(now, event_loop);
+        if self.gameplay.is_none()
+            && let (Some(loader), Some(backend)) = (&mut self.simply_love, &mut self.backend)
+        {
+            loader.pump(&mut self.assets, backend, ASSET_UPLOAD_BUDGET);
+        }
+        while let Some(events) = self.input.next_due(now) {
+            self.dispatch(events, event_loop);
+        }
+        // Gameplay takes wall-clock time like `App` (its song position comes
+        // from the audio clock regardless); menus keep a bounded step.
+        let dt = if self.gameplay.is_some() {
+            elapsed
+        } else {
+            elapsed.min(MAX_MENU_FRAME_SECONDS)
+        };
+        // Advance `act!` tweens, as `App::run_frame` does before its updates.
+        deadlib_present::runtime::tick(dt);
+        if let Some(session) = &mut self.gameplay {
+            let outcome = session.update(dt, &mut self.audio, &mut self.music_clock);
+            self.trace_gameplay_frame(dt);
+            if outcome != Outcome::Running {
+                self.end_gameplay(outcome, event_loop);
+            }
+        } else {
+            let effect = T::update(&mut self.state, self.screen, dt);
+            self.apply(effect, event_loop);
+        }
+        if !self.shell.should_skip_compose_and_draw() {
+            self.draw(now, event_loop);
+        }
+        if !self.first_frame_drawn {
+            self.first_frame_drawn = true;
+            host_log(format_args!(
+                "Theme host: first frame {:.0} ms after launch",
+                self.launched.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+        if let Some(paths) = self.simply_love_paths.take() {
+            self.simply_love = Some(SimplyLoveAssets::spawn(paths));
+        }
+        // Uncapped modes chain the next frame, as `App::chain_continuous_redraw`.
+        if self.frame_interval_state().interval.is_none()
+            && !self.shell.should_skip_compose_and_draw()
+        {
+            self.request_redraw("chain");
+        }
+    }
+
+    fn trace_gameplay_frame(&mut self, dt: f32) {
+        let Some(trace) = &mut self.trace else {
+            return;
+        };
+        trace.frames += 1;
+        trace.dt_sum += dt;
+        trace.dt_max = trace.dt_max.max(dt);
+        let now = Instant::now();
+        let window = now.duration_since(trace.window_start).as_secs_f32();
+        if window < 1.0 {
+            return;
+        }
+        let line = self
+            .gameplay
+            .as_ref()
+            .map(|session| session.trace_line(&mut self.music_clock))
+            .unwrap_or_default();
+        warn!(
+            "Theme host trace: wall={:.1}s window={window:.2}s frames={} dt_sum={:.3}s dt_max={:.3}s focused={} occluded={} surface={} {line}",
+            now.duration_since(trace.started).as_secs_f32(),
+            trace.frames,
+            trace.dt_sum,
+            trace.dt_max,
+            self.shell.frame_loop.window_focused(),
+            self.shell.frame_loop.window_occluded(),
+            self.shell.frame_loop.surface_active(),
+        );
+        trace.window_start = now;
+        trace.frames = 0;
+        trace.dt_sum = 0.0;
+        trace.dt_max = 0.0;
+    }
+
+    fn draw(&mut self, now: Instant, event_loop: &ActiveEventLoop) {
+        let back_pressure = self.present_back_pressure();
+        if let (Some(session), Some(backend)) = (&mut self.gameplay, &mut self.backend) {
+            if let Err(e) = session.draw(
+                &self.assets,
+                backend,
+                &self.shell.metrics,
+                now.duration_since(self.started).as_secs_f32(),
+                back_pressure,
+            ) {
+                error!("Failed to draw gameplay frame: {e}");
+                event_loop.exit();
+            }
+            return;
+        }
+
+        self.actors.clear();
+        T::push_actors(&self.state, self.screen, &mut self.actors);
+        self.render_targets.clear();
+        T::push_render_targets(&self.state, self.screen, &mut self.render_targets);
+        if let (Some(glyphs), Some(backend)) = (&mut self.glyphs, &mut self.backend) {
+            glyphs.request_actors(&self.assets, &self.actors);
+            glyphs.pump(&mut self.assets, backend, GLYPH_WAIT);
+            if glyphs.busy() {
+                self.request_redraw("glyph cache");
+            }
+        }
+        self.text_cache.begin_frame_stats(false);
+        self.scratch.begin_frame_stats(false);
+        // With no targets this is exactly the single-pass screen build.
+        let mut frame = compose::build_passes(
+            std::iter::once(compose::ActorSegment::new(&self.actors)),
+            &self.render_targets,
+            T::CLEAR_COLOR,
+            &self.shell.metrics,
+            self.assets.fonts(),
+            now.duration_since(self.started).as_secs_f32(),
+            &mut self.text_cache,
+            &mut self.scratch,
+            self.assets.texture_context(),
+            None,
+        );
+        if let Some(backend) = &mut self.backend
+            && let Err(e) = backend.draw(&frame, self.assets.textures(), back_pressure)
+        {
+            error!("Failed to draw frame: {e}");
+            event_loop.exit();
+        }
+        self.scratch.recycle_frame(&mut frame);
+    }
+}
+
+impl<T: HostedTheme> ApplicationHandler<UserEvent> for Host<T> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        if let Err(e) = self.init_graphics(event_loop) {
+            error!("Failed to initialize graphics: {e}");
+            event_loop.exit();
+            return;
+        }
+        // Score submission needs the online services' startup checks, which
+        // the main app also starts once graphics are up.
+        deadsync_online::runtime::init();
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Key(raw) => self.key(raw, event_loop),
+            UserEvent::Pad(ev) => {
+                if self.focused {
+                    let events = self.input.map_pad(&ev, Instant::now);
+                    self.dispatch(events, event_loop);
+                }
+            }
+            UserEvent::GamepadSystem(_) => {}
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        if window_id != window.id() {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(focused) => self.set_focused(focused),
+            WindowEvent::Occluded(occluded) => {
+                let plan = apply_shell_window_occlusion(&mut self.shell, occluded, Instant::now());
+                if let Some(reason) = plan.redraw_reason {
+                    self.request_redraw(reason);
+                }
+            }
+            WindowEvent::Resized(size) => {
+                let plan = apply_shell_surface_active(
+                    &mut self.shell,
+                    size.width > 0 && size.height > 0,
+                    Instant::now(),
+                );
+                if let Some(reason) = plan.redraw_reason {
+                    self.request_redraw(reason);
+                }
+                let cfg = config::runtime::get();
+                let size =
+                    render_size_for_physical(&window, cfg.video_renderer, cfg.high_dpi, size);
+                if size.width > 0 && size.height > 0 {
+                    space::set_current_window_px(size.width, size.height);
+                    space::set_current_metrics(self.shell.metrics);
+                    if let Some(backend) = &mut self.backend {
+                        backend.resize(size.width, size.height);
+                    }
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            WindowEvent::KeyboardInput {
+                event: key_event, ..
+            } => {
+                // Same fallback as the main app when no raw keyboard backend runs.
+                if !deadlib_input_native::unix_raw_keyboard_backend_active()
+                    && let winit::keyboard::PhysicalKey::Code(code) = key_event.physical_key
+                {
+                    self.key(
+                        RawKeyboardEvent {
+                            code,
+                            pressed: key_event.state == winit::event::ElementState::Pressed,
+                            repeat: key_event.repeat,
+                            timestamp: Instant::now(),
+                            host_nanos: deadlib_platform::host_time::now_nanos(),
+                        },
+                        event_loop,
+                    );
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let size = window.inner_size();
+                if size.width > 0 && size.height > 0 {
+                    self.pointer(
+                        PointerEvent::Move {
+                            x: position.x as f32 / size.width as f32 * space::screen_width(),
+                            y: position.y as f32 / size.height as f32 * space::screen_height(),
+                        },
+                        event_loop,
+                    );
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                let event = match state {
+                    winit::event::ElementState::Pressed => PointerEvent::Press,
+                    winit::event::ElementState::Released => PointerEvent::Release,
+                };
+                self.pointer(event, event_loop);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                self.pointer(PointerEvent::Scroll(lines), event_loop);
+            }
+            WindowEvent::RedrawRequested => {
+                let _ = self.shell.take_redraw_request_timing(Instant::now());
+                self.frame(event_loop);
+            }
+            _ => {}
+        }
+    }
+
+    /// Pace redraws with `App`'s scheduler: the max-FPS cap when vsync is
+    /// off, background throttling, and no new request while one is pending.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            return;
+        }
+        let interval = self.frame_interval_state();
+        let plan = self.shell.frame_loop.plan_wait(Instant::now(), interval);
+        if let Some(reason) = plan.redraw_reason {
+            self.request_redraw(reason);
+        }
+        event_loop.set_control_flow(match plan.control {
+            FrameWaitControl::Poll => ControlFlow::Poll,
+            FrameWaitControl::Wait => ControlFlow::Wait,
+            FrameWaitControl::WaitUntil(deadline) => ControlFlow::WaitUntil(deadline),
+        });
+    }
+}

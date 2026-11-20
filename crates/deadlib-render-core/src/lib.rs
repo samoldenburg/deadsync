@@ -1,7 +1,10 @@
+mod capabilities;
 mod frame;
+pub mod mipmap;
 #[cfg(any(test, feature = "test-util"))]
 pub mod frame_compare;
 
+pub use capabilities::Capabilities;
 pub use frame::{
     CameraUploadCache, DRAW_STORAGE_NAMES, DRAW_STORAGE_SLOTS, DrawOp, DrawStorageStats, MeshRun,
     RenderFrame, RenderTargetFrame, SOFTWARE_MESH_STORAGE_SLOT, SOFTWARE_OBJECTS_STORAGE_SLOT,
