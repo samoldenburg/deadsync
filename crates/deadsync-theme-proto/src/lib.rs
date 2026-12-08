@@ -12,18 +12,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod board;
+pub mod field;
 mod brand;
 mod browse;
 pub mod design;
 pub mod frost;
 pub mod live_glass;
+pub mod shade;
 mod grade;
 mod icon_set;
 pub mod icons;
 mod library;
 pub mod mips;
 mod pad_test;
+mod perf;
 mod results;
+mod sound;
 mod style;
 mod title;
 mod type_test;
@@ -152,6 +156,18 @@ pub enum ProtoRuntimeRequest {
     },
     /// Development: play the profile's last played chart, scoring nothing.
     StartLastPlayed,
+    /// Make the noteskin `name` ready for the chart preview, off the game
+    /// thread: load it with [`field::load_skin`] and upload its textures.
+    /// Answered with [`field_skin_ready`]; a host that already has it
+    /// resident may stay silent.
+    LoadNoteskin { name: String },
+    /// Load the notes of one chart for the chart preview with
+    /// [`field::load_notes`], off the game thread. Answered with
+    /// [`chart_notes_ready`].
+    LoadChartNotes {
+        simfile: PathBuf,
+        chart_hash: String,
+    },
 }
 
 pub type ProtoEffect = ThemeEffect<ProtoScreen, ProtoRuntimeRequest>;
@@ -269,6 +285,39 @@ pub struct State {
     pad_test: pad_test::State,
     style: style::State,
     results: results::State,
+    fps: FrameRate,
+}
+
+/// Frames counted over half-second windows, for the corner counter.
+#[derive(Default)]
+struct FrameRate {
+    time: f32,
+    frames: u32,
+    shown: Option<f32>,
+}
+
+impl FrameRate {
+    fn tick(&mut self, dt: f32) {
+        self.time += dt;
+        self.frames += 1;
+        if self.time >= 0.5 {
+            self.shown = Some(self.frames as f32 / self.time);
+            self.time = 0.0;
+            self.frames = 0;
+        }
+    }
+
+    fn push(&self, actors: &mut Vec<Actor>) {
+        let Some(fps) = self.shown else {
+            return;
+        };
+        let text = format!("{fps:.0} fps");
+        let w = deadlib_present::space::screen_width();
+        let r = design::Rect::new(w - 58.0, 6.0, 52.0, 16.0);
+        design::panel(actors, r, 8.0, [0.0, 0.0, 0.0, 0.55], 240);
+        design::Label::new(&text, 10.0, design::TEXT).bold().align(design::Align::Center)
+            .draw(actors, r.x + r.w * 0.5, r.y + r.h * 0.5, 241);
+    }
 }
 
 #[must_use]
@@ -350,6 +399,47 @@ pub fn row_art_ready(state: &mut State, path: PathBuf, key: Arc<str>, size: (u32
     state.browse.row_art_ready(path, key, size);
 }
 
+/// Host report: the noteskin asked for with `LoadNoteskin`, every texture
+/// it draws with uploaded; `None` if it would not load.
+pub fn field_skin_ready(state: &mut State, skin: Option<field::FieldSkin>) {
+    state.browse.field_skin_ready(skin);
+}
+
+/// Host report: the notes of `chart_hash` asked for with `LoadChartNotes`;
+/// `None` if they would not load.
+pub fn chart_notes_ready(state: &mut State, chart_hash: String, notes: Option<field::FieldNotes>) {
+    state.browse.chart_notes_ready(chart_hash, notes);
+}
+
+/// Host report, before every update: where the music is, in seconds into
+/// the playing file (`None` without audio). Song select times its chart
+/// preview and playhead by it.
+pub fn set_music_time(state: &mut State, seconds: Option<f32>) {
+    state.browse.set_music_time(seconds);
+}
+
+/// The selected song's preview window as `(start, length)` seconds of its
+/// music, for an offline render to stand in for the music clock.
+#[doc(hidden)]
+#[must_use]
+pub fn preview_window(state: &State) -> Option<(f32, f32)> {
+    state.browse.preview_window()
+}
+
+/// The chart preview's player options, read from the profile on entering
+/// song select.
+#[doc(hidden)]
+#[must_use]
+pub fn field_options(state: &State) -> &field::FieldOptions {
+    state.browse.field_options()
+}
+
+/// Replace the chart preview's player options, for offline renders.
+#[doc(hidden)]
+pub fn set_field_options(state: &mut State, options: field::FieldOptions) {
+    state.browse.set_field_options(options);
+}
+
 /// Show a made-up standing board (`ac`, `top` or `gs`) on Browse in place
 /// of the online ones, for offline renders. False for an unknown name.
 #[doc(hidden)]
@@ -366,6 +456,7 @@ pub fn generated_textures() -> Vec<(&'static str, image::RgbaImage)> {
 }
 
 pub fn update(state: &mut State, screen: ProtoScreen, dt: f32) -> ProtoEffect {
+    state.fps.tick(dt);
     match screen {
         ProtoScreen::Title => state.title.update(dt),
         ProtoScreen::Library => return state.library.update(dt),
@@ -408,6 +499,16 @@ pub fn pointer(state: &mut State, screen: ProtoScreen, event: Pointer) -> ProtoE
     }
 }
 
+/// Shaders Proto draws with; the host registers them before the first frame.
+pub fn shaders() -> Vec<deadlib_render_core::shader::ShaderSource> {
+    shade::sources()
+}
+
+/// Host report: whether the shaders are live (see [`shade::enabled`]).
+pub fn set_custom_shaders(_state: &mut State, supported: bool) {
+    shade::set_enabled(supported);
+}
+
 /// Host report: whether the renderer draws offscreen render targets. With
 /// them, glass blurs the live scene behind it on the GPU
 /// ([`live_glass`]); without, it samples the CPU-blurred art
@@ -435,6 +536,7 @@ pub fn push_actors(state: &State, screen: ProtoScreen, actors: &mut Vec<Actor>) 
         ProtoScreen::Gameplay => results::push_starting(actors),
         ProtoScreen::Results => state.results.push_actors(actors),
     }
+    state.fps.push(actors);
 }
 
 pub(crate) use design::approach;

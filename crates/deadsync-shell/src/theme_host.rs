@@ -29,7 +29,7 @@ use deadsync_audio_stream::{AudioControl, MusicClock};
 use deadsync_profile::compat as profile;
 use deadsync_theme::{AudioCut, Theme, ThemeAssetManifest, ThemeEffect};
 use deadsync_theme_proto as proto;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -102,6 +102,13 @@ pub enum HostRequest {
     /// Development: play the profile's last played chart. Never saves or
     /// submits a score.
     StartLastPlayed,
+    /// Have the noteskin `name` ready for the theme's chart preview: loaded
+    /// off-thread, its textures uploaded a few a frame, then
+    /// [`HostEvent::FieldSkin`]. Silent if it is already resident.
+    LoadNoteskin { name: String },
+    /// The notes of one chart for the theme's chart preview, loaded
+    /// off-thread and answered with [`HostEvent::ChartNotes`].
+    LoadChartNotes { simfile: PathBuf, chart_hash: String },
 }
 
 /// Results the host reports back to a theme.
@@ -136,6 +143,11 @@ pub enum HostEvent {
     StageCancelled,
     /// Save and upload status of the last finished stage changed.
     UploadStatus(Vec<UploadLine>),
+    /// The noteskin asked for with `LoadNoteskin`, every texture it draws
+    /// with resident; `None` if it would not load.
+    FieldSkin(Option<Box<proto::field::FieldSkin>>),
+    /// The notes asked for with `LoadChartNotes`; `None` if they would not load.
+    ChartNotes { chart_hash: String, notes: Option<Box<proto::field::FieldNotes>> },
 }
 
 /// Row thumbnails live in a fixed ring of textures; the oldest is reused.
@@ -233,6 +245,86 @@ fn accent_of(image: &image::RgbaImage) -> Option<[f32; 3]> {
     }))
 }
 
+/// Chart notes for the theme's preview, by chart hash.
+type NotesLoaded = (String, Option<Box<proto::field::FieldNotes>>);
+
+/// Decoded textures the noteskin worker may hold ready ahead of the uploads.
+const SKIN_DECODED_AHEAD: usize = 2;
+
+/// The noteskin the theme's chart preview draws with, as Simply Love's
+/// browser loads its own (`app::browser_skin`): compiled, its geometry
+/// built and its textures decoded on a worker, uploaded here one a frame.
+#[derive(Default)]
+struct FieldSkinService {
+    /// The skin loading or loaded.
+    name: Option<String>,
+    loading: Option<Receiver<proto::field::SkinLoad>>,
+    skin: Option<Box<proto::field::FieldSkin>>,
+    /// Every texture it draws with, as uploaded.
+    keys: Vec<String>,
+}
+
+impl FieldSkinService {
+    /// Have `name` ready. Loads again for a different skin, or when a
+    /// texture it draws with is gone (gameplay or a renderer switch may
+    /// have dropped it); otherwise nothing to do.
+    fn want(&mut self, name: String, assets: &AssetManager) {
+        let same = self.name.as_deref() == Some(name.as_str());
+        if same && (self.loading.is_some() || self.keys.iter().all(|key| assets.has_uploaded_texture_key(key))) {
+            return;
+        }
+        let (tx, rx) = sync_channel(SKIN_DECODED_AHEAD);
+        let metrics = space::Metrics::centered(space::screen_width(), space::screen_height());
+        let worker_name = name.clone();
+        let spawned = std::thread::Builder::new().name("proto-noteskin".to_owned()).spawn(move || {
+            space::set_current_metrics(metrics);
+            proto::field::load_skin(&worker_name, |message| tx.send(message).is_ok());
+        });
+        // Dropping an older receiver ends its worker at its next send.
+        *self = Self { name: Some(name), loading: spawned.ok().map(|_| rx), skin: None, keys: Vec::new() };
+    }
+
+    /// Take one message from the worker. Returns the skin once every
+    /// texture is up (or `Some(None)` if it failed), else `None`.
+    fn pump(
+        &mut self,
+        assets: &mut AssetManager,
+        backend: &mut Backend,
+    ) -> Option<Option<Box<proto::field::FieldSkin>>> {
+        use proto::field::SkinLoad;
+        let message = match self.loading.as_ref()?.try_recv() {
+            Ok(message) => message,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.loading = None;
+                return None;
+            }
+        };
+        match message {
+            SkinLoad::Skin(skin) => self.skin = Some(skin),
+            SkinLoad::Texture { key, image, sampler } => {
+                // Up already -- gameplay's, with gameplay's sampler -- stays.
+                if !assets.has_uploaded_texture_key(&key)
+                    && let Err(e) = assets.update_texture_for_key_with_sampler(backend, &key, &image, sampler)
+                {
+                    warn!("Theme host: noteskin texture '{key}' did not upload: {e}");
+                }
+                self.keys.push(key);
+            }
+            SkinLoad::Done => {
+                self.loading = None;
+                return Some(self.skin.take());
+            }
+            SkinLoad::Failed(e) => {
+                warn!("Theme host: noteskin '{}' did not load: {e}", self.name.as_deref().unwrap_or_default());
+                self.loading = None;
+                return Some(None);
+            }
+        }
+        None
+    }
+}
+
 enum ScanMessage {
     Progress {
         done: usize,
@@ -270,6 +362,14 @@ pub trait HostedTheme: Theme {
     /// Offscreen passes drawn before the frame's actors, in order. Only
     /// asked for once [`Self::set_render_targets`] reported support.
     fn push_render_targets(_state: &Self::State, _screen: Self::Screen, _out: &mut Vec<RenderTarget>) {}
+    /// Shaders the theme draws with (`Actor::Shaded`); registered with the
+    /// renderer before the first frame.
+    fn shaders() -> Vec<deadlib_render_core::shader::ShaderSource> {
+        Vec::new()
+    }
+    /// Whether `Actor::Shaded` draws: the renderer supports theme shaders
+    /// and every one in [`Self::shaders`] compiled. Told once at startup.
+    fn set_custom_shaders(_state: &mut Self::State, _supported: bool) {}
     /// Fonts to fill in at run time with glyphs their sheets lack; see
     /// [`deadlib_assets::glyph_cache`].
     fn glyph_cache() -> Option<GlyphCacheConfig> {
@@ -279,6 +379,9 @@ pub trait HostedTheme: Theme {
     fn prewarm_text(_state: &Self::State) -> String {
         String::new()
     }
+    /// Where the music is, in seconds into the playing file, told before
+    /// every menu update; `None` without audio.
+    fn music_time(_state: &mut Self::State, _seconds: Option<f32>) {}
 }
 
 /// Mouse input for a theme, with positions in canvas pixels.
@@ -331,6 +434,8 @@ impl HostedTheme for proto::ProtoTheme {
                 HostRequest::StartGameplay { simfile, chart_hash }
             }
             R::StartLastPlayed => HostRequest::StartLastPlayed,
+            R::LoadNoteskin { name } => HostRequest::LoadNoteskin { name },
+            R::LoadChartNotes { simfile, chart_hash } => HostRequest::LoadChartNotes { simfile, chart_hash },
         }
     }
     fn host_event(state: &mut Self::State, event: HostEvent) -> Effect<Self> {
@@ -362,11 +467,18 @@ impl HostedTheme for proto::ProtoTheme {
             }
             HostEvent::StageCancelled => return proto::stage_cancelled(state),
             HostEvent::UploadStatus(uploads) => proto::upload_status(state, uploads),
+            HostEvent::FieldSkin(skin) => proto::field_skin_ready(state, skin.map(|skin| *skin)),
+            HostEvent::ChartNotes { chart_hash, notes } => {
+                proto::chart_notes_ready(state, chart_hash, notes.map(|notes| *notes));
+            }
         }
         ThemeEffect::None
     }
     fn update(state: &mut Self::State, screen: Self::Screen, dt: f32) -> Effect<Self> {
         proto::update(state, screen, dt)
+    }
+    fn music_time(state: &mut Self::State, seconds: Option<f32>) {
+        proto::set_music_time(state, seconds);
     }
     fn handle_input(
         state: &mut Self::State,
@@ -390,6 +502,12 @@ impl HostedTheme for proto::ProtoTheme {
     }
     fn push_actors(state: &Self::State, screen: Self::Screen, actors: &mut Vec<Actor>) {
         proto::push_actors(state, screen, actors);
+    }
+    fn shaders() -> Vec<deadlib_render_core::shader::ShaderSource> {
+        proto::shaders()
+    }
+    fn set_custom_shaders(state: &mut Self::State, supported: bool) {
+        proto::set_custom_shaders(state, supported);
     }
     fn set_render_targets(state: &mut Self::State, supported: bool) {
         proto::set_render_targets(state, supported);
@@ -498,6 +616,7 @@ fn run_theme<T: HostedTheme>(
         music_clock,
         gameplay: None,
         trace: None,
+        menu_timing: MenuTiming::default(),
         simply_love: None,
         simply_love_paths: Some(asset_paths),
         uploads: None,
@@ -511,6 +630,8 @@ fn run_theme<T: HostedTheme>(
         backdrop_slot: 0,
         thumb_channel: channel(),
         thumb_next: 0,
+        field_skin: FieldSkinService::default(),
+        notes_channel: channel(),
         window: None,
         backend: None,
         backend_type: cfg.video_renderer,
@@ -542,6 +663,8 @@ struct Host<T: HostedTheme> {
     /// While set, gameplay replaces the theme's screen for input, update and draw.
     gameplay: Option<GameplaySession>,
     trace: Option<GameplayTrace>,
+    /// Menu frame costs, logged every few seconds.
+    menu_timing: MenuTiming,
     /// Simply Love's gameplay assets, loading in the background.
     simply_love: Option<SimplyLoveAssets>,
     /// Where to load them from, until that load starts after the first frame.
@@ -560,6 +683,10 @@ struct Host<T: HostedTheme> {
     backdrop_slot: usize,
     thumb_channel: (Sender<Thumb>, Receiver<Thumb>),
     thumb_next: usize,
+    /// The chart preview's noteskin, loading or resident.
+    field_skin: FieldSkinService,
+    /// Chart notes loaded for the theme's preview, by chart hash.
+    notes_channel: (Sender<NotesLoaded>, Receiver<NotesLoaded>),
     window: Option<Arc<Window>>,
     backend: Option<Backend>,
     backend_type: BackendType,
@@ -633,6 +760,17 @@ impl<T: HostedTheme> Host<T> {
         for (key, image) in T::generated_textures() {
             self.assets.update_texture_for_key(&mut backend, key, &image)?;
         }
+        let mut shaders_ok = backend.capabilities().custom_shaders;
+        if shaders_ok {
+            for source in T::shaders() {
+                if let Err(error) = backend.register_shader(&source) {
+                    error!("Theme shader {} failed: {error}", source.name);
+                    shaders_ok = false;
+                }
+            }
+        }
+        info!(target: "startup", "Theme shaders: {}", if shaders_ok { "on" } else { "off" });
+        T::set_custom_shaders(&mut self.state, shaders_ok);
         host_log(format_args!(
             "Theme host startup: window+renderer {window_ms:.0} ms, theme assets {assets_ms:.0} ms, generated textures {:.0} ms, {:.0} ms since launch",
             phase.elapsed().as_secs_f64() * 1000.0,
@@ -810,6 +948,18 @@ impl<T: HostedTheme> Host<T> {
                     }
                 }
             }
+            HostRequest::LoadNoteskin { name } => self.field_skin.want(name, &self.assets),
+            HostRequest::LoadChartNotes { simfile, chart_hash } => {
+                let tx = self.notes_channel.0.clone();
+                let offset = config::runtime::get().global_offset_seconds;
+                std::thread::spawn(move || {
+                    let notes = proto::field::load_notes(&simfile, &chart_hash, offset)
+                        .inspect_err(|e| warn!("Theme host: chart preview notes: {e}"))
+                        .ok()
+                        .map(Box::new);
+                    let _ = tx.send((chart_hash, notes));
+                });
+            }
             HostRequest::StartLastPlayed => {
                 if self.library_loaded {
                     self.start_last_played(event_loop);
@@ -939,6 +1089,20 @@ impl<T: HostedTheme> Host<T> {
                 let size = image.dimensions();
                 self.notify(HostEvent::RowArt { path, key: Arc::from(key), size }, event_loop);
             }
+        }
+    }
+
+    /// Hand over chart notes as they load, and keep the preview's noteskin
+    /// uploading: one texture a frame, so a heavy skin never stalls one.
+    fn poll_field(&mut self, event_loop: &ActiveEventLoop) {
+        while let Ok((chart_hash, notes)) = self.notes_channel.1.try_recv() {
+            self.notify(HostEvent::ChartNotes { chart_hash, notes }, event_loop);
+        }
+        let Some(backend) = self.backend.as_mut() else {
+            return;
+        };
+        if let Some(skin) = self.field_skin.pump(&mut self.assets, backend) {
+            self.notify(HostEvent::FieldSkin(skin), event_loop);
         }
     }
 
@@ -1073,6 +1237,7 @@ impl<T: HostedTheme> Host<T> {
         self.poll_scan(event_loop);
         self.poll_backdrop(event_loop);
         self.poll_thumbs(event_loop);
+        self.poll_field(event_loop);
         self.poll_uploads(now, event_loop);
         if self.gameplay.is_none()
             && let (Some(loader), Some(backend)) = (&mut self.simply_love, &mut self.backend)
@@ -1082,6 +1247,7 @@ impl<T: HostedTheme> Host<T> {
         while let Some(events) = self.input.next_due(now) {
             self.dispatch(events, event_loop);
         }
+        let polled = Instant::now();
         // Gameplay takes wall-clock time like `App` (its song position comes
         // from the audio clock regardless); menus keep a bounded step.
         let dt = if self.gameplay.is_some() {
@@ -1098,8 +1264,18 @@ impl<T: HostedTheme> Host<T> {
                 self.end_gameplay(outcome, event_loop);
             }
         } else {
+            let music = self
+                .audio
+                .is_available()
+                .then(|| self.music_clock.snapshot())
+                .filter(|clock| clock.has_music_mapping)
+                .map(|clock| (clock.music_nanos as f64 * 1e-9) as f32);
+            T::music_time(&mut self.state, music);
             let effect = T::update(&mut self.state, self.screen, dt);
             self.apply(effect, event_loop);
+            let updated = Instant::now();
+            self.menu_timing.pre[0] += polled.duration_since(now).as_secs_f64();
+            self.menu_timing.pre[1] += updated.duration_since(polled).as_secs_f64();
         }
         if !self.shell.should_skip_compose_and_draw() {
             self.draw(now, event_loop);
@@ -1171,10 +1347,12 @@ impl<T: HostedTheme> Host<T> {
             return;
         }
 
+        let t_build = Instant::now();
         self.actors.clear();
         T::push_actors(&self.state, self.screen, &mut self.actors);
         self.render_targets.clear();
         T::push_render_targets(&self.state, self.screen, &mut self.render_targets);
+        let t_glyphs = Instant::now();
         if let (Some(glyphs), Some(backend)) = (&mut self.glyphs, &mut self.backend) {
             glyphs.request_actors(&self.assets, &self.actors);
             glyphs.pump(&mut self.assets, backend, GLYPH_WAIT);
@@ -1182,6 +1360,7 @@ impl<T: HostedTheme> Host<T> {
                 self.request_redraw("glyph cache");
             }
         }
+        let t_compose = Instant::now();
         self.text_cache.begin_frame_stats(false);
         self.scratch.begin_frame_stats(false);
         // With no targets this is exactly the single-pass screen build.
@@ -1197,13 +1376,65 @@ impl<T: HostedTheme> Host<T> {
             self.assets.texture_context(),
             None,
         );
+        let t_draw = Instant::now();
         if let Some(backend) = &mut self.backend
             && let Err(e) = backend.draw(&frame, self.assets.textures(), back_pressure)
         {
             error!("Failed to draw frame: {e}");
             event_loop.exit();
         }
+        let t_end = Instant::now();
+        let vertices = frame.mesh_vertices.len() + frame.render_targets.iter().map(|t| t.mesh_vertices.len()).sum::<usize>();
+        self.menu_timing.note([t_build, t_glyphs, t_compose, t_draw, t_end], vertices);
         self.scratch.recycle_frame(&mut frame);
+    }
+}
+
+/// What menu frames cost, summed over a few seconds and logged.
+#[derive(Default)]
+struct MenuTiming {
+    since: Option<Instant>,
+    last: Option<Instant>,
+    frames: u32,
+    /// Seconds in: theme actors, glyph cache, pass building, backend draw.
+    parts: [f64; 4],
+    worst: f64,
+    vertices: usize,
+    /// Seconds in: polling workers and input, the theme's update.
+    pre: [f64; 2],
+}
+
+impl MenuTiming {
+    fn note(&mut self, t: [Instant; 5], vertices: usize) {
+        let since = *self.since.get_or_insert(t[0]);
+        if let Some(last) = self.last {
+            self.worst = self.worst.max(t[4].duration_since(last).as_secs_f64());
+        }
+        self.last = Some(t[4]);
+        self.frames += 1;
+        for (i, part) in self.parts.iter_mut().enumerate() {
+            *part += t[i + 1].duration_since(t[i]).as_secs_f64();
+        }
+        self.vertices = vertices;
+        let window = t[4].duration_since(since).as_secs_f64();
+        if window < 5.0 {
+            return;
+        }
+        let n = f64::from(self.frames.max(1));
+        let ms = |s: f64| s / n * 1e3;
+        debug!(
+            "Menu frames: {:.0} fps, worst {:.1} ms; per frame: polls {:.2} ms, update {:.2} ms, theme {:.2} ms, glyphs {:.2} ms, passes {:.2} ms, draw {:.2} ms; {} vertices",
+            n / window,
+            self.worst * 1e3,
+            ms(self.pre[0]),
+            ms(self.pre[1]),
+            ms(self.parts[0]),
+            ms(self.parts[1]),
+            ms(self.parts[2]),
+            ms(self.parts[3]),
+            self.vertices,
+        );
+        *self = Self { last: self.last, ..Self::default() };
     }
 }
 

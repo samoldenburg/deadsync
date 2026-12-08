@@ -6,9 +6,15 @@ license = "GPL-3.0"
 
 [dependencies]
 deadlib-assets = { path = "../deadlib-assets" }
+deadlib-audio-decode = { path = "../deadlib-audio-decode" }
 deadlib-present = { path = "../deadlib-present" }
+deadlib-render-core = { path = "../deadlib-render-core" }
 deadsync-assets = { path = "../deadsync-assets" }
 deadsync-chart = { path = "../deadsync-chart" }
+deadsync-core = { path = "../deadsync-core" }
+deadsync-gameplay = { path = "../deadsync-gameplay" }
+deadsync-notefield = { path = "../deadsync-notefield" }
+deadsync-rules = { path = "../deadsync-rules" }
 deadsync-online = { path = "../deadsync-online" }
 deadsync-profile = { path = "../deadsync-profile" }
 deadsync-score = { path = "../deadsync-score" }
@@ -17,14 +23,16 @@ deadsync-input = { path = "../deadsync-input" }
 deadsync-theme = { path = "../deadsync-theme" }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 glam = "0.34.1"
+log = "0.4.34"
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]
+# Validates shade.wgsl in tests (the version wgpu already uses).
+naga = { version = "30.0.1", features = ["wgsl-in"] }
 ab_glyph = { version = "0.2.32", features = ["variable-fonts"] }
 ttf-parser = "0.25.1"
 deadlib-render = { path = "../deadlib-render" }
 deadsync-config = { path = "../deadsync-config" }
-deadsync-core = { path = "../deadsync-core" }
 # Lucide SVG rasterizer for `examples/bake_icons.rs`; no text or system fonts needed.
 resvg = { version = "0.45", default-features = false }
 

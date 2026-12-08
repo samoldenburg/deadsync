@@ -48,7 +48,7 @@ mod backend {
         fn half_candidate(
             buffer: &mut [u64],
             alpha: bool,
-        ) -> impl FnMut(usize, [f32; 4], BlendMode) + '_ {
+        ) -> impl PixelWriter + '_ {
             half_writer(buffer, alpha)
         }
 

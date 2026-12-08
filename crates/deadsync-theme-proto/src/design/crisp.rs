@@ -876,9 +876,44 @@ pub fn triangle(actors: &mut Vec<Actor>, cx: f32, cy: f32, w: f32, h: f32, degre
     push_mesh(actors, out.into(), cx, cy, c, BlendMode::Alpha, z);
 }
 
-/// The corners of a `r`-sized parallelogram whose top edge is pushed
-/// `lean` to the right of its bottom edge (clockwise from top left), with
-/// every edge moved `grow` outward (negative shrinks).
+/// Upward triangles, each `(cx, cy, size, alpha)`: apex at the top centre
+/// of a `size` square centred on (`cx`, `cy`), base along its foot, opacity
+/// `alpha` at the apex falling linearly to `alpha * foot` at the base, every
+/// edge antialiased. One mesh, drawn additively in `color`.
+pub fn triangles_add(actors: &mut Vec<Actor>, items: impl IntoIterator<Item = (f32, f32, f32, f32)>, foot: f32, color: Rgb, z: i16) {
+    let f = hairline() * 0.5;
+    let mut out = Vec::new();
+    for (cx, cy, size, alpha) in items {
+        if size <= f * 4.0 || alpha <= 0.0 {
+            continue;
+        }
+        let h = size * 0.5;
+        let corners = [[0.0, -h], [h, h], [-h, h]];
+        let side = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+        let (la, lb, lc) = (side(corners[1], corners[2]), side(corners[2], corners[0]), side(corners[0], corners[1]));
+        let perimeter = la + lb + lc;
+        let incentre = [0, 1].map(|i| (la * corners[0][i] + lb * corners[1][i] + lc * corners[2][i]) / perimeter);
+        let inradius = area2(corners[0], corners[1], corners[2]).abs() / perimeter;
+        let ring = |grow: f32| -> [[f32; 2]; 3] {
+            let k = ((inradius + grow) / inradius).max(0.0);
+            corners.map(|p| [cx + incentre[0] + (p[0] - incentre[0]) * k, cy + incentre[1] + (p[1] - incentre[1]) * k])
+        };
+        // The shade is affine in y, so it is exact across every triangle.
+        let shade = |p: [f32; 2]| alpha * (foot - 1.0).mul_add(((p[1] - (cy - h)) / size).clamp(0.0, 1.0), 1.0);
+        let (inner, outer) = (ring(-f), ring(f));
+        let a_in = inner.map(shade);
+        tri(&mut out, flat_pos, [0, 1, 2].map(|i| vertex(inner[i], a_in[i])));
+        strip(&mut out, &inner, &outer, &a_in, &[0.0; 3]);
+    }
+    if !out.is_empty() {
+        push_mesh(actors, out.into(), 0.0, 0.0, [color[0], color[1], color[2], 1.0], BlendMode::Add, z);
+    }
+}
+
+/// The corners of a parallelogram whose bottom edge is `r`'s and whose top
+/// edge is `r`'s pushed `lean` to the right (clockwise from top left), with
+/// every edge moved `grow` outward (negative shrinks). Shapes laid side by
+/// side `w` apart share their slanted edges, so they tile without gaps.
 fn slant_ring(r: Rect, lean: f32, grow: f32) -> Vec<[f32; 2]> {
     let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
     // A vertical offset leaves the slanted sides' x at the middle unchanged;
@@ -887,12 +922,12 @@ fn slant_ring(r: Rect, lean: f32, grow: f32) -> Vec<[f32; 2]> {
     let (yt, yb) = (y0 - grow, y1 + grow);
     // x on the left edge at height y: from (x0, y1) to (x0 + lean, y0).
     let left = |y: f32| x0 + lean * (y1 - y) / r.h.max(1e-3) - side;
-    let right = |y: f32| x1 - lean * (y - y0) / r.h.max(1e-3) + side;
+    let right = |y: f32| x1 + lean * (y1 - y) / r.h.max(1e-3) + side;
     vec![[left(yt), yt], [right(yt), yt], [right(yb), yb], [left(yb), yb]]
 }
 
-/// A solid parallelogram filling `r` with its top edge leaned `lean` px to
-/// the right of the bottom (negative leans left), every edge antialiased.
+/// A solid parallelogram on `r`'s bottom edge with its top edge shifted
+/// `lean` px right (negative leans left), every edge antialiased.
 /// `top` and `bottom` scale the alpha down the shape, for a sheen.
 #[allow(clippy::too_many_arguments)]
 pub fn slant(actors: &mut Vec<Actor>, r: Rect, lean: f32, c: [f32; 4], top: f32, bottom: f32, z: i16) {
@@ -924,6 +959,67 @@ pub fn slant_outline(actors: &mut Vec<Actor>, r: Rect, lean: f32, thickness: f32
     push_mesh(actors, out.into(), 0.0, 0.0, c, BlendMode::Alpha, z);
 }
 
+/// [`slant`]'s shape filled with colour that varies across it: `stops` are
+/// (distance along the shape from its left edge, RGBA, straight alpha) in
+/// increasing order, blended linearly between, each slice cut on the slant.
+/// Every edge is feathered like [`slant`]'s, so a gradient box is one
+/// antialiased mesh: compose layers into the stops rather than stacking
+/// shapes, whose coincident feathered edges would show a seam.
+pub fn slant_wash(actors: &mut Vec<Actor>, r: Rect, lean: f32, stops: &[(f32, [f32; 4])], z: i16) {
+    if stops.is_empty() || r.w <= 0.0 || r.h <= 0.0 {
+        return;
+    }
+    let f = hairline() * 0.5;
+    let h = r.h.max(1e-3);
+    // The slanted sides move sideways by f / cos to sit f px off the edge.
+    let side = f * lean.hypot(h) / h;
+    let along = |x: f32, y: f32| [r.x + x + lean * (r.y + r.h - y) / h, y];
+    // Columns from edge to edge: the first and last stops stretch to the ends.
+    let mut cols: Vec<(f32, [f32; 4])> = Vec::with_capacity(stops.len() + 2);
+    let first = stops[0].1;
+    let last = stops[stops.len() - 1].1;
+    cols.push((side, first));
+    for &(x, c) in stops {
+        if x > side && x < r.w - side {
+            cols.push((x, c));
+        }
+    }
+    cols.push((r.w - side, last));
+    let (yt, yb, ot, ob) = (r.y + f, r.y + r.h - f, r.y - f, r.y + r.h + f);
+    let clear = |c: [f32; 4]| [c[0], c[1], c[2], 0.0];
+    let v = |p: [f32; 2], color: [f32; 4]| MeshVertex { pos: p, color };
+    let mut out = Vec::with_capacity(cols.len() * 18 + 12);
+    for pair in cols.windows(2) {
+        let ((xa, ca), (xb, cb)) = (pair[0], pair[1]);
+        if xb <= xa {
+            continue;
+        }
+        let (bl, br, tr, tl) = (along(xa, yb), along(xb, yb), along(xb, yt), along(xa, yt));
+        tri(&mut out, flat_pos, [v(tl, ca), v(tr, cb), v(br, cb)]);
+        tri(&mut out, flat_pos, [v(tl, ca), v(br, cb), v(bl, ca)]);
+        // Feathers above and below, out to the shape's outer edge.
+        let (otl, otr, obl, obr) = (along(xa, ot), along(xb, ot), along(xa, ob), along(xb, ob));
+        tri(&mut out, flat_pos, [v(otl, clear(ca)), v(otr, clear(cb)), v(tr, cb)]);
+        tri(&mut out, flat_pos, [v(otl, clear(ca)), v(tr, cb), v(tl, ca)]);
+        tri(&mut out, flat_pos, [v(bl, ca), v(br, cb), v(obr, clear(cb))]);
+        tri(&mut out, flat_pos, [v(bl, ca), v(obr, clear(cb)), v(obl, clear(ca))]);
+    }
+    // Feathers down the slanted ends, corner to corner.
+    for (x_in, x_out, c) in [(side, -side, first), (r.w - side, r.w + side, last)] {
+        let (ti, bi) = (along(x_in, yt), along(x_in, yb));
+        let (to, bo) = (along(x_out, ot), along(x_out, ob));
+        let (ti_o, bi_o) = (along(x_in, ot), along(x_in, ob));
+        tri(&mut out, flat_pos, [v(ti, c), v(bi, c), v(bo, clear(c))]);
+        tri(&mut out, flat_pos, [v(ti, c), v(bo, clear(c)), v(to, clear(c))]);
+        // The corners between the end feather and the top and bottom ones.
+        tri(&mut out, flat_pos, [v(ti, c), v(to, clear(c)), v(ti_o, clear(c))]);
+        tri(&mut out, flat_pos, [v(bi, c), v(bi_o, clear(c)), v(bo, clear(c))]);
+    }
+    if !out.is_empty() {
+        push_mesh(actors, out.into(), 0.0, 0.0, [1.0; 4], BlendMode::Alpha, z);
+    }
+}
+
 /// Soft light around [`slant`]'s shape, fading to nothing `spread` px out;
 /// drawn additively.
 #[allow(clippy::too_many_arguments)]
@@ -942,7 +1038,15 @@ pub fn slant_glow(actors: &mut Vec<Actor>, r: Rect, lean: f32, color: Rgb, sprea
     push_mesh(actors, out.into(), 0.0, 0.0, [color[0], color[1], color[2], alpha], BlendMode::Add, z);
 }
 
-/// A ring like [`super::ring_mesh`] with both edges feathered.
+/// Coloured vertices (canvas pixels) drawn additively, as light.
+pub fn mesh_add(actors: &mut Vec<Actor>, vertices: Mesh, alpha: f32, z: i16) {
+    if alpha > 0.0 && !vertices.is_empty() {
+        push_mesh(actors, vertices, 0.0, 0.0, [1.0, 1.0, 1.0, alpha], BlendMode::Add, z);
+    }
+}
+
+/// A ring like [`super::ring_mesh`] with both edges feathered, and for a
+/// part ring, both cut ends too.
 pub(super) fn ring(radius: f32, thickness: f32, fraction: f32, color: [f32; 4]) -> Mesh {
     let fraction = fraction.clamp(0.0, 1.0);
     let mut values = vec![radius, thickness, fraction * 64.0];
@@ -951,22 +1055,33 @@ pub(super) fn ring(radius: f32, thickness: f32, fraction: f32, color: [f32; 4]) 
         let f = hairline() * 0.5;
         let segments = (corner_segments(radius) * 4).max(48);
         let filled = (fraction * segments as f32).ceil() as usize;
-        let point = |i: usize, r: f32| {
-            let angle = (i as f32 / segments as f32).min(fraction) * std::f32::consts::TAU;
-            [radius + angle.sin() * r, radius - angle.cos() * r]
-        };
+        let at = |angle: f32, r: f32| [radius + angle.sin() * r, radius - angle.cos() * r];
         let edges = [radius + f, radius - f, radius - thickness + f, radius - thickness - f];
         let alphas = [0.0, 1.0, 1.0, 0.0];
-        let mut out = Vec::with_capacity(filled * 18);
-        for i in 0..filled {
+        let c = |a: f32| [color[0], color[1], color[2], a];
+        let mut out = Vec::with_capacity(filled * 18 + 36);
+        // One slice of the ring between two angles, its alpha scaled by
+        // `k0` at the first and `k1` at the second.
+        let mut slice = |a0: f32, a1: f32, k0: f32, k1: f32| {
             for band in 0..3 {
                 let (r0, r1) = (edges[band], edges[band + 1].max(0.0));
-                let (a0, a1) = (alphas[band] * color[3], alphas[band + 1] * color[3]);
-                let c = |a: f32| [color[0], color[1], color[2], a];
+                let (b0, b1) = (alphas[band] * color[3], alphas[band + 1] * color[3]);
                 let v = |p, a| MeshVertex { pos: p, color: c(a) };
-                out.extend([v(point(i, r0), a0), v(point(i + 1, r0), a0), v(point(i + 1, r1), a1)]);
-                out.extend([v(point(i, r0), a0), v(point(i + 1, r1), a1), v(point(i, r1), a1)]);
+                out.extend([v(at(a0, r0), b0 * k0), v(at(a1, r0), b0 * k1), v(at(a1, r1), b1 * k1)]);
+                out.extend([v(at(a0, r0), b0 * k0), v(at(a1, r1), b1 * k1), v(at(a0, r1), b1 * k0)]);
             }
+        };
+        let turn = |i: usize| (i as f32 / segments as f32).min(fraction) * std::f32::consts::TAU;
+        for i in 0..filled {
+            slice(turn(i), turn(i + 1), 1.0, 1.0);
+        }
+        if fraction > 0.0 && fraction < 1.0 {
+            // Each cut end fades out over a device pixel (measured at the
+            // ring's middle) past the nominal end.
+            let d = 2.0 * f / (radius - thickness * 0.5).max(f);
+            let end = fraction * std::f32::consts::TAU;
+            slice(end, end + d, 1.0, 0.0);
+            slice(-d, 0.0, 0.0, 1.0);
         }
         out
     })
@@ -1691,6 +1806,48 @@ pub fn tree(actors: &mut Vec<Actor>, trunk: &[Ink], branches: &[Branch], width: 
     build_tree(&mut out, trunk, branches, width, round);
     if !out.is_empty() {
         push_mesh(actors, out.into(), 0.0, 0.0, [1.0; 4], BlendMode::Alpha, z);
+    }
+}
+
+/// Antialiased lines `width` thick along each of `lines`, coloured per
+/// point, drawn additively as light in one mesh. Built as a plain strip per
+/// line (a solid core and a one-device-pixel feather each side, joints
+/// mitred by the averaged normal), so it is cheap enough to rebuild for
+/// dozens of lines every frame. Points should be closely spaced.
+pub fn threads_add<'a>(actors: &mut Vec<Actor>, lines: impl IntoIterator<Item = &'a [Ink]>, width: f32, z: i16) {
+    let f = hairline();
+    let core = (width - f).max(f * 0.5) * 0.5;
+    let edge = core + f;
+    let mut out: Vec<MeshVertex> = Vec::new();
+    for line in lines {
+        let n = line.len();
+        if n < 2 {
+            continue;
+        }
+        let normal = |i: usize| {
+            let (a, b) = (line[i.saturating_sub(1)].pos, line[(i + 1).min(n - 1)].pos);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.hypot(dy).max(1e-6);
+            [-dy / len, dx / len]
+        };
+        let mut prev: Option<[MeshVertex; 4]> = None;
+        for (i, ink) in line.iter().enumerate() {
+            let nm = normal(i);
+            let at = |d: f32, a: f32| MeshVertex {
+                pos: [nm[0].mul_add(d, ink.pos[0]), nm[1].mul_add(d, ink.pos[1])],
+                color: [ink.color[0], ink.color[1], ink.color[2], ink.color[3] * a],
+            };
+            let row = [at(-edge, 0.0), at(-core, 1.0), at(core, 1.0), at(edge, 0.0)];
+            if let Some(p) = prev {
+                for k in 0..3 {
+                    out.extend([p[k], row[k], row[k + 1], p[k], row[k + 1], p[k + 1]]);
+                }
+            }
+            prev = Some(row);
+        }
+    }
+    if !out.is_empty() {
+        push_mesh(actors, out.into(), 0.0, 0.0, [1.0; 4], BlendMode::Add, z);
     }
 }
 

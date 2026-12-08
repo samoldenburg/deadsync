@@ -71,6 +71,8 @@ pub fn texture_mip_policy(key: &str) -> MipPolicy {
     } else if key.starts_with("host/thumb/")
         || key.starts_with("render-screen/thumb/")
         || key == "render-screen/banner"
+        // The 128 px GrooveStats logo shows at 14 canvas px on the board.
+        || key == "GrooveStats.png"
     {
         MipPolicy::levels(ART_MIP_LEVELS)
     } else {

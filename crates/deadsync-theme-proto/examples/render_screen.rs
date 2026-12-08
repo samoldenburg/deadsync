@@ -29,6 +29,12 @@
 //!                   press sets moving is seen apart from the screen arriving.
 //!   `--hold DIR,S`  hold up, down, left or right for S seconds as time
 //!                   runs (released after S, if that is within `--time`).
+//!   `--preview-time S`  stand in for the music clock: the song's preview
+//!                   is heard S seconds past its sample start, so the chart
+//!                   preview beside the density graph scrolls to there.
+//!   `--noteskin NAME`, `--speed C600|X2.5|M650`, `--mini PERCENT`,
+//!   `--reverse`     the chart preview's player options (otherwise the
+//!                   default profile's).
 //!   `--board-fixture NAME`  show a made-up standing board instead: `ac`
 //!                   (personalised around the player, with a rival and jumps
 //!                   in rank), `top` (the player holds rank one) or `gs`.
@@ -119,6 +125,17 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let screen = args.next().ok_or(USAGE)?;
     let out = PathBuf::from(args.next().ok_or(USAGE)?);
+    if screen == "browse" {
+        // Pack stages show arrowcloud's popularity; the render runs on its own
+        // clock, so wait (on the wall clock, briefly) for the list first.
+        deadsync_online::arrowcloud_packs::ensure();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while deadsync_online::arrowcloud_packs::snapshot().phase == deadsync_online::arrowcloud_packs::Phase::Loading
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
     let (mut width, mut height, mut time) = (1920_u32, 1080_u32, 1.25_f32);
     let mut crops = Vec::new();
     let mut legacy = false;
@@ -144,6 +161,13 @@ fn main() -> Result<()> {
             no_mips = true;
             continue;
         }
+        if flag == "--no-shaders" {
+            continue;
+        }
+        if flag == "--reverse" {
+            browse.reverse = true;
+            continue;
+        }
         if flag == "--cpu-frost" {
             live_glass = false;
             continue;
@@ -162,6 +186,10 @@ fn main() -> Result<()> {
             "--settle" => browse.settle = value.parse()?,
             "--click" => browse.click = Some(point(&value)?),
             "--board-fixture" => browse.board_fixture = Some(value),
+            "--preview-time" => browse.preview_time = Some(value.parse()?),
+            "--noteskin" => browse.noteskin = Some(value),
+            "--speed" => browse.speed = Some(value.parse()?),
+            "--mini" => browse.mini = Some(value.parse()?),
             "--font" => ds::select_ui_face(&value)?,
             "--tag" => tag = Some(value),
             "--num-font" => num_font = Some(&*Box::leak(value.into_boxed_str())),
@@ -243,7 +271,16 @@ fn main() -> Result<()> {
     let mut targets = Vec::new();
     let mut state = proto::init();
     proto::set_render_targets(&mut state, live_glass);
-    let mut host = Host { assets: &mut assets, backend: &mut backend, thumbs: 0, backdrop: 0 };
+    // `--no-shaders` draws Proto's mesh fallbacks, as on a renderer without
+    // theme shaders.
+    let shaders = !std::env::args().any(|a| a == "--no-shaders") && backend.capabilities().custom_shaders;
+    if shaders {
+        for source in proto::shaders() {
+            backend.register_shader(&source)?;
+        }
+    }
+    proto::set_custom_shaders(&mut state, shaders);
+    let mut host = Host { assets: &mut assets, backend: &mut backend, thumbs: 0, backdrop: 0, songs: None };
     let step = |state: &mut proto::State, screen: ProtoScreen| {
         let _ = proto::enter(state, screen);
         let mut t = 0.0;
@@ -261,6 +298,46 @@ fn main() -> Result<()> {
         }
         "browse" => {
             run_browse(&mut host, &mut state, &browse, &root, &data, time)?;
+            // `PROTO_BENCH=N`: time N frames of update and actor building.
+            if let Some(frames) = std::env::var("PROTO_BENCH").ok().and_then(|n| n.parse::<u32>().ok()) {
+                let (mut up, mut build, mut count) = (0.0_f64, 0.0_f64, 0usize);
+                for _ in 0..frames {
+                    let t0 = std::time::Instant::now();
+                    let _ = proto::update(&mut state, ProtoScreen::Browse, 1.0 / 120.0);
+                    let t1 = std::time::Instant::now();
+                    let mut scratch = Vec::new();
+                    proto::push_actors(&state, ProtoScreen::Browse, &mut scratch);
+                    let mut targets = Vec::new();
+                    proto::push_render_targets(&state, ProtoScreen::Browse, &mut targets);
+                    up += (t1 - t0).as_secs_f64();
+                    build += t1.elapsed().as_secs_f64();
+                    count = scratch.len() + targets.iter().map(|t| t.children.len()).sum::<usize>();
+                }
+                let n = f64::from(frames);
+                let verts = |list: &[deadlib_present::actors::Actor]| -> usize {
+                    list.iter().map(|actor| match actor {
+                        deadlib_present::actors::Actor::Mesh { vertices, .. } => vertices.len(),
+                        deadlib_present::actors::Actor::TexturedMesh { vertices, .. } => vertices.len(),
+                        _ => 0,
+                    }).sum()
+                };
+                let mut scratch = Vec::new();
+                proto::push_actors(&state, ProtoScreen::Browse, &mut scratch);
+                let mut targets = Vec::new();
+                proto::push_render_targets(&state, ProtoScreen::Browse, &mut targets);
+                let mut big: Vec<(usize, i16, &str)> = scratch.iter().filter_map(|actor| match actor {
+                    deadlib_present::actors::Actor::Mesh { vertices, z, blend, .. } => Some((vertices.len(), *z, if matches!(blend, deadlib_render_core::BlendMode::Add) { "add" } else { "alpha" })),
+                    deadlib_present::actors::Actor::TexturedMesh { vertices, z, .. } => Some((vertices.len(), *z, "tex")),
+                    _ => None,
+                }).collect();
+                big.sort_by(|a, b| b.0.cmp(&a.0));
+                let mut by_z = std::collections::BTreeMap::<i16, (usize, usize)>::new();
+                for (n, z, _) in &big { let e = by_z.entry(*z).or_default(); e.0 += n; e.1 += 1; }
+                eprintln!("bench: top {:?}", &big[..big.len().min(12)]);
+                eprintln!("bench: by z {by_z:?}");
+                eprintln!("bench: main {} verts; targets {:?}", verts(&scratch), targets.iter().map(|t| verts(&t.children)).collect::<Vec<_>>());
+                eprintln!("bench: update {:.3} ms, build {:.3} ms per frame, {count} actors", up / n * 1e3, build / n * 1e3);
+            }
             proto::push_actors(&state, ProtoScreen::Browse, &mut actors);
             proto::push_render_targets(&state, ProtoScreen::Browse, &mut targets);
             // `DEBUG_SHOW_GLASS=1`: draw the blurred scene over everything.
@@ -323,6 +400,27 @@ fn main() -> Result<()> {
             started.elapsed().as_secs_f64() * 1000.0
         );
     }
+    if let Some(frames) = std::env::var("PROTO_BENCH").ok().and_then(|n| n.parse::<u32>().ok()) {
+        let (mut cache, mut scratch) = (TextLayoutCache::default(), ComposeScratch::default());
+        let started = std::time::Instant::now();
+        let mut verts = 0;
+        for _ in 0..frames {
+            let frame = compose::build_passes(
+                std::iter::once(compose::ActorSegment::new(&actors)),
+                &targets,
+                proto::CLEAR_COLOR,
+                &metrics,
+                assets.fonts(),
+                time,
+                &mut cache,
+                &mut scratch,
+                assets.texture_context(),
+                None,
+            );
+            verts = frame.mesh_vertices.len();
+        }
+        eprintln!("bench: compose {:.3} ms per frame, {verts} frame vertices", started.elapsed().as_secs_f64() * 1e3 / f64::from(frames));
+    }
     let frame = compose::build_passes(
         std::iter::once(compose::ActorSegment::new(&actors)),
         &targets,
@@ -376,6 +474,12 @@ struct BrowseOptions {
     /// Seconds the screen runs before any input, so motion after a press
     /// can be seen apart from the screen arriving.
     settle: f32,
+    /// Where the preview's music is heard, seconds past its sample start.
+    preview_time: Option<f32>,
+    noteskin: Option<String>,
+    speed: Option<deadsync_rules::scroll::ScrollSpeedSetting>,
+    mini: Option<f32>,
+    reverse: bool,
 }
 
 /// The parts of the theme host the example stands in for: texture uploads
@@ -385,6 +489,8 @@ struct Host<'a> {
     backend: &'a mut deadlib_render::Backend,
     thumbs: usize,
     backdrop: usize,
+    /// The songs folder, once `browse` knows it, for `ScanLibrary`.
+    songs: Option<PathBuf>,
 }
 
 /// As the theme host's `THUMB_BOX`: thumbnails keep their aspect inside it.
@@ -451,6 +557,46 @@ impl Host<'_> {
                         proto::row_art_ready(state, path, key, size);
                     }
                 }
+            }
+            ThemeEffect::Runtime(ProtoRuntimeRequest::ScanLibrary) => {
+                let Some(songs) = self.songs.clone() else {
+                    return;
+                };
+                let started = std::time::Instant::now();
+                deadsync_simfile::app_runtime::scan_and_load_songs_with_progress_counts(
+                    &songs,
+                    deadsync_simfile::scan::SongScanMode::Startup,
+                    &mut |_, _, _, _| {},
+                );
+                let count: usize = deadsync_simfile::runtime_cache::get_song_cache().iter().map(|p| p.songs.len()).sum();
+                eprintln!("scanned {count} songs from {} in {:.1}s", songs.display(), started.elapsed().as_secs_f32());
+                proto::library_ready(state);
+            }
+            // As the theme host's noteskin service, all at once.
+            ThemeEffect::Runtime(ProtoRuntimeRequest::LoadNoteskin { name }) => {
+                let mut skin = None;
+                proto::field::load_skin(&name, |message| {
+                    match message {
+                        proto::field::SkinLoad::Skin(loaded) => skin = Some(*loaded),
+                        proto::field::SkinLoad::Texture { key, image, sampler } => {
+                            if !self.assets.has_uploaded_texture_key(&key)
+                                && let Err(e) = self.assets.update_texture_for_key_with_sampler(self.backend, &key, &image, sampler)
+                            {
+                                eprintln!("upload {key}: {e}");
+                            }
+                        }
+                        proto::field::SkinLoad::Done => {}
+                        proto::field::SkinLoad::Failed(e) => eprintln!("noteskin {name}: {e}"),
+                    }
+                    true
+                });
+                proto::field_skin_ready(state, skin);
+            }
+            ThemeEffect::Runtime(ProtoRuntimeRequest::LoadChartNotes { simfile, chart_hash }) => {
+                let notes = proto::field::load_notes(&simfile, &chart_hash, 0.0)
+                    .inspect_err(|e| eprintln!("chart notes: {e}"))
+                    .ok();
+                proto::chart_notes_ready(state, chart_hash, notes);
             }
             // Audio, gameplay and navigation have no place in a still.
             _ => {}
@@ -528,20 +674,40 @@ fn run_browse(host: &mut Host, state: &mut proto::State, options: &BrowseOptions
     {
         return Err(format!("unknown board fixture {name:?}: try ac, top or gs").into());
     }
-    let effect = proto::enter(state, screen);
-    if matches!(effect, ThemeEffect::Runtime(ProtoRuntimeRequest::ScanLibrary)) {
-        let started = std::time::Instant::now();
-        deadsync_simfile::app_runtime::scan_and_load_songs_with_progress_counts(
-            &songs,
-            deadsync_simfile::scan::SongScanMode::Startup,
-            &mut |_, _, _, _| {},
-        );
-        let count: usize = deadsync_simfile::runtime_cache::get_song_cache().iter().map(|p| p.songs.len()).sum();
-        eprintln!("scanned {count} songs from {} in {:.1}s", songs.display(), started.elapsed().as_secs_f32());
-        proto::library_ready(state);
+    host.songs = Some(songs.clone());
+    // The chart preview's options: the default profile's, with any given here.
+    let mut field = proto::field::FieldOptions::from_profile();
+    if let Some(name) = &options.noteskin {
+        field.noteskin.clone_from(name);
     }
+    if let Some(speed) = options.speed {
+        field.speed = speed;
+    }
+    if let Some(mini) = options.mini {
+        field.mini_percent = mini;
+    }
+    field.reverse |= options.reverse;
+    let effect = proto::enter(state, screen);
+    proto::set_field_options(state, field);
+    let effect = match effect {
+        // `enter` asked for the profile's skin; ask for the chosen one.
+        ThemeEffect::Batch(effects) => ThemeEffect::batch(
+            effects
+                .into_iter()
+                .filter(|effect| !matches!(effect, ThemeEffect::Runtime(ProtoRuntimeRequest::LoadNoteskin { .. })))
+                .collect(),
+        ),
+        effect => effect,
+    };
+    host.serve(state, effect);
+    let name = proto::field_options(state).noteskin.clone();
+    host.serve(state, ThemeEffect::Runtime(ProtoRuntimeRequest::LoadNoteskin { name }));
     let dt = 1.0 / 120.0;
+    let preview_time = options.preview_time;
     let frame = |state: &mut proto::State, host: &mut Host| {
+        // The music clock, held at the chosen moment of the preview.
+        let heard = preview_time.zip(proto::preview_window(state)).map(|(at, (start, _))| start + at);
+        proto::set_music_time(state, heard);
         let effect = proto::update(state, screen, dt);
         host.serve(state, effect);
     };

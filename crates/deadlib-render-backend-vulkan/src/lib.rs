@@ -2234,6 +2234,8 @@ fn record_render_pass(
                 device.cmd_clear_attachments(cmd, &[clear], &[rect]);
             }
             match *op {
+                // Theme shaders are not supported here (capabilities say so).
+                DrawOp::Shader(_) => {}
                 DrawOp::Sprite(run) => {
                     let Some(texture) = resolved_texture(state, textures, run.texture_handle)
                     else {

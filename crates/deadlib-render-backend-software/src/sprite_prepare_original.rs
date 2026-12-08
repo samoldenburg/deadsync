@@ -102,6 +102,8 @@ pub(super) fn prepare_objects(
             prepared.push(PreparedObject::ClearDepth);
         }
         match *op {
+            // Theme shaders are not supported here (capabilities say so).
+            DrawOp::Shader(_) => {}
             DrawOp::Sprite(run) => {
                 if textures.software_texture(run.texture_handle).is_none() {
                     continue;

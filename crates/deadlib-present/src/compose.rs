@@ -83,6 +83,18 @@ enum DrawKind {
     Sprite,
     Mesh,
     TexturedMesh,
+    Shader,
+}
+
+#[derive(Clone)]
+struct ShaderPayload {
+    transform: Matrix4,
+    tint: [f32; 4],
+    shader: renderer::shader::ShaderId,
+    vertices: Arc<[renderer::shader::ShaderVertex]>,
+    params: renderer::shader::ShaderParams,
+    textures: [renderer::TextureHandle; 2],
+    blend: renderer::shader::ShaderBlend,
 }
 
 #[derive(Clone)]
@@ -110,6 +122,7 @@ struct FrameBuilder {
     items: Vec<DrawItem>,
     meshes: Vec<Option<MeshPayload>>,
     textured_meshes: Vec<Option<TexturedMeshPayload>>,
+    shaded: Vec<Option<ShaderPayload>>,
 }
 
 impl FrameBuilder {
@@ -122,6 +135,7 @@ impl FrameBuilder {
         self.items.clear();
         self.meshes.clear();
         self.textured_meshes.clear();
+        self.shaded.clear();
     }
 
     fn reserve(&mut self, additional: usize) {
@@ -131,7 +145,9 @@ impl FrameBuilder {
     fn append_retained(&mut self, cached: &Self, sprite_start: u32, order_counter: &mut u32) {
         let mesh_start = saturating_u32(self.meshes.len());
         let textured_mesh_start = saturating_u32(self.textured_meshes.len());
+        let shaded_start = saturating_u32(self.shaded.len());
         self.meshes.extend(cached.meshes.iter().cloned());
+        self.shaded.extend(cached.shaded.iter().cloned());
         self.textured_meshes
             .extend(cached.textured_meshes.iter().cloned());
 
@@ -141,6 +157,7 @@ impl FrameBuilder {
                 DrawKind::Sprite => item.payload_index.saturating_add(sprite_start),
                 DrawKind::Mesh => item.payload_index.saturating_add(mesh_start),
                 DrawKind::TexturedMesh => item.payload_index.saturating_add(textured_mesh_start),
+                DrawKind::Shader => item.payload_index.saturating_add(shaded_start),
             };
             item.order = *order_counter;
             *order_counter = order_counter.saturating_add(1);
@@ -174,6 +191,20 @@ impl FrameBuilder {
             blend,
             camera,
             kind: DrawKind::Sprite,
+        });
+    }
+
+    fn push_shaded(&mut self, order: u32, z: i16, camera: u8, payload: ShaderPayload) {
+        let payload_index = saturating_u32(self.shaded.len());
+        self.shaded.push(Some(payload));
+        self.items.push(DrawItem {
+            texture_handle: renderer::INVALID_TEXTURE_HANDLE,
+            order,
+            payload_index,
+            z,
+            blend: BlendMode::Alpha,
+            camera,
+            kind: DrawKind::Shader,
         });
     }
 
@@ -238,6 +269,7 @@ impl FrameBuilder {
             EditablePayload::Sprite(instance_index) => {
                 self.push_sprite(texture_handle, order, z, blend, camera, instance_index);
             }
+            EditablePayload::Shader(payload) => self.push_shaded(order, z, camera, payload),
             EditablePayload::Mesh {
                 transform,
                 tint,
@@ -311,6 +343,17 @@ impl FrameBuilder {
         let old = self.items[index];
         let (kind, payload_index) = match object_type {
             EditablePayload::Sprite(index) => (DrawKind::Sprite, index),
+            EditablePayload::Shader(payload) => {
+                let slot = if old.kind == DrawKind::Shader {
+                    old.payload_index
+                } else {
+                    let slot = saturating_u32(self.shaded.len());
+                    self.shaded.push(None);
+                    slot
+                };
+                self.shaded[slot as usize] = Some(payload);
+                (DrawKind::Shader, slot)
+            }
             EditablePayload::Mesh {
                 transform,
                 tint,
@@ -378,6 +421,11 @@ impl FrameBuilder {
     fn take_payload(&mut self, item: DrawItem) -> EditablePayload {
         match item.kind {
             DrawKind::Sprite => EditablePayload::Sprite(item.payload_index),
+            DrawKind::Shader => EditablePayload::Shader(
+                self.shaded[item.payload_index as usize]
+                    .take()
+                    .expect("draw item references live shaded payload"),
+            ),
             DrawKind::Mesh => {
                 let payload = self.meshes[item.payload_index as usize]
                     .take()
@@ -427,6 +475,8 @@ enum EditablePayload {
         clear_depth_after: bool,
         sampler: Option<renderer::MeshSampler>,
     },
+    /// Shaded draws pass through edits unchanged, like colored meshes.
+    Shader(ShaderPayload),
 }
 
 #[derive(Clone)]
@@ -1173,6 +1223,8 @@ where
             mesh_vertices: target_render.mesh_vertices,
             tmesh_instances: target_render.tmesh_instances,
             tmesh_geometries: target_render.tmesh_geometries,
+            shader_vertices: target_render.shader_vertices,
+            shader_params: target_render.shader_params,
             ops: target_render.ops,
         });
     }
@@ -1387,6 +1439,7 @@ where
     tmesh_geometries.clear();
     ops.clear();
     tmesh_geom_map.clear();
+    let mut shaded = ShadedOut::default();
     // Fallback sorting can fragment sprite runs. Count the gather plan while
     // finalizing so the hot path never rescans the completed operation list.
     let gather_plan = if sort_fallback {
@@ -1397,6 +1450,7 @@ where
             &mut tmesh_geometries,
             &mut ops,
             &mut tmesh_geom_map,
+            &mut shaded,
         )
     } else {
         finish_frame::<false>(
@@ -1406,6 +1460,7 @@ where
             &mut tmesh_geometries,
             &mut ops,
             &mut tmesh_geom_map,
+            &mut shaded,
         )
     };
     if sort_fallback {
@@ -1443,6 +1498,8 @@ where
         mesh_vertices,
         tmesh_instances,
         tmesh_geometries,
+        shader_vertices: shaded.vertices,
+        shader_params: shaded.params,
         ops,
     }
 }
@@ -1811,6 +1868,13 @@ fn sprite_runs_are_compatible(previous: renderer::SpriteRun, current: renderer::
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Theme-shaded vertices and parameter blocks gathered for one pass.
+#[derive(Default)]
+struct ShadedOut {
+    vertices: Vec<renderer::shader::ShaderVertex>,
+    params: Vec<renderer::shader::ShaderParams>,
+}
+
 fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
     builder: &mut FrameBuilder,
     mesh_vertices: &mut Vec<renderer::MeshVertex>,
@@ -1818,6 +1882,7 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
     tmesh_geometries: &mut Vec<renderer::TexturedMeshGeometry>,
     ops: &mut Vec<renderer::DrawOp>,
     geom_map: &mut HashMap<TMeshGeomKey, u32, rustc_hash::FxBuildHasher>,
+    shaded: &mut ShadedOut,
 ) -> SpriteGatherStats {
     if ops.capacity() < builder.items.len() {
         ops.reserve(builder.items.len());
@@ -1929,6 +1994,40 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                     previous_sprite = None;
                 }
                 cursor += object_count;
+            }
+            DrawKind::Shader => {
+                let payload = builder.shaded[item.payload_index as usize]
+                    .as_ref()
+                    .expect("draw item references live shaded payload");
+                if payload.vertices.is_empty() {
+                    cursor += 1;
+                    continue;
+                }
+                let vertex_start = saturating_u32(shaded.vertices.len());
+                let transform = payload.transform;
+                shaded.vertices.extend(payload.vertices.iter().map(|vertex| {
+                    let pos = transform * Vector4::new(vertex.pos[0], vertex.pos[1], 0.0, 1.0);
+                    renderer::shader::ShaderVertex {
+                        pos: [pos.x, pos.y],
+                        local: vertex.local,
+                        tint: mul_rgba(payload.tint, vertex.tint),
+                    }
+                }));
+                let params = saturating_u32(shaded.params.len());
+                shaded.params.push(payload.params);
+                ops.push(renderer::DrawOp::Shader(renderer::shader::ShaderRun {
+                    shader: payload.shader,
+                    vertex_start,
+                    vertex_count: saturating_u32(shaded.vertices.len()).saturating_sub(vertex_start),
+                    params,
+                    textures: payload.textures,
+                    blend: payload.blend,
+                    camera,
+                }));
+                if TRACK_SPRITE_RUNS {
+                    previous_sprite = None;
+                }
+                cursor += 1;
             }
             DrawKind::TexturedMesh => {
                 let TexturedMeshPayload {
@@ -5289,6 +5388,12 @@ fn capture_retained_frame(
         let mut item = source;
         item.payload_index = match source.kind {
             DrawKind::Sprite => source.payload_index.checked_sub(sprite_start_u32)?,
+            DrawKind::Shader => {
+                let payload = objects.shaded.get(source.payload_index as usize)?.as_ref()?;
+                let index = saturating_u32(cached_builder.shaded.len());
+                cached_builder.shaded.push(Some(payload.clone()));
+                index
+            }
             DrawKind::Mesh => {
                 let payload = objects
                     .meshes
@@ -5609,6 +5714,8 @@ fn push_shadow_objects_for_range(
         let item = out.items[i];
         let z = item.z.saturating_sub(1);
         match item.kind {
+            // Shaders draw their own shadows.
+            DrawKind::Shader => {}
             DrawKind::Sprite => {
                 let mut sprite = sprite_instances[item.payload_index as usize];
                 let mut shadow_tint = color;
@@ -7136,6 +7243,42 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                             mul_rgba(*shadow_color, style.tint),
                         );
                     }
+                },
+            );
+        }
+
+        actors::Actor::Shaded {
+            offset,
+            shader,
+            vertices,
+            params,
+            textures,
+            blend,
+            tint,
+            visible,
+            z,
+        } => {
+            if !*visible || vertices.is_empty() {
+                return;
+            }
+            let offset = x_fold.map_or(*offset, |fold| fold.offset(*offset));
+            let rect = place_rect(parent, [0.0, 0.0], offset, [actors::SizeSpec::Px(0.0); 2]);
+            let transform = Matrix4::from_translation(Vector3::new(m.left + rect.x, m.top - rect.y, 0.0))
+                * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0));
+            let order = *order_counter;
+            *order_counter = order.saturating_add(1);
+            out.push_shaded(
+                order,
+                base_z.saturating_add(*z),
+                camera,
+                ShaderPayload {
+                    transform,
+                    tint: mul_rgba(style.tint, *tint),
+                    shader: *shader,
+                    vertices: Arc::clone(vertices),
+                    params: *params,
+                    textures: *textures,
+                    blend: *blend,
                 },
             );
         }
@@ -8891,7 +9034,7 @@ fn object_world_area(
             }
             textured_mesh_world_area_portable(vertices, &transform)
         }
-        EditablePayload::Mesh { .. } => 0.0,
+        EditablePayload::Mesh { .. } | EditablePayload::Shader(_) => 0.0,
     }
 }
 
@@ -8962,7 +9105,7 @@ fn clip_object_to_world_masks(
                 && bounds.bottom >= mask.bottom
                 && bounds.top <= mask.top
         } else {
-            matches!(obj.object_type, EditablePayload::Mesh { .. })
+            matches!(obj.object_type, EditablePayload::Mesh { .. } | EditablePayload::Shader(_))
         };
         if unchanged {
             // A contained candidate borrows the source. Preserve strict area
@@ -9061,6 +9204,7 @@ fn clip_objects_range_to_world_rect(
     for read in start..len {
         let item = objects.items[read];
         let keep = match item.kind {
+            DrawKind::Shader => true,
             DrawKind::Sprite => {
                 // Ordinary clipping changes only the instance. Detach a draw
                 // only when rotation promotes the sprite to a textured mesh.
@@ -9166,7 +9310,7 @@ fn clip_sprite_object_to_world_rect_with_recycled(
     }
     let mut textured_mesh_bounds = None;
     match &obj.object_type {
-        EditablePayload::Mesh { .. } => return true,
+        EditablePayload::Mesh { .. } | EditablePayload::Shader(_) => return true,
         EditablePayload::TexturedMesh {
             instance, vertices, ..
         } => {
@@ -9381,7 +9525,9 @@ fn clipped_sprite_object_to_world_rect(
             }
             Some(clipped)
         }
-        EditablePayload::Mesh { .. } => unreachable!("callers keep colored meshes unchanged"),
+        EditablePayload::Mesh { .. } | EditablePayload::Shader(_) => {
+            unreachable!("callers keep colored meshes and shaded draws unchanged")
+        }
     }
 }
 
@@ -10191,6 +10337,7 @@ mod tests {
             &mut tmesh_geometries,
             &mut ops,
             &mut geom_map,
+            &mut super::ShadedOut::default(),
         );
         (
             RenderFrame {
@@ -10201,6 +10348,8 @@ mod tests {
                 mesh_vertices,
                 tmesh_instances,
                 tmesh_geometries,
+                shader_vertices: Vec::new(),
+                shader_params: Vec::new(),
                 ops,
             },
             stats,
@@ -10727,6 +10876,7 @@ mod tests {
             &mut geometries,
             &mut ops,
             &mut geometry_map,
+            &mut super::ShadedOut::default(),
         );
 
         assert_eq!(ops.len(), 2);
@@ -12166,6 +12316,7 @@ mod tests {
                     items: builder.items.clone(),
                     meshes: builder.meshes.clone(),
                     textured_meshes: builder.textured_meshes.clone(),
+                    shaded: builder.shaded.clone(),
                 },
                 sprites.clone(),
             );
@@ -14007,6 +14158,8 @@ mod tests {
                 ]),
                 cache_key: INVALID_TMESH_CACHE_KEY,
             }],
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: Vec::new(),
         };
 

@@ -430,6 +430,22 @@ pub enum Actor {
         z: i16,
     },
 
+    /// Triangles drawn by a theme shader (see `deadlib_render_core::shader`),
+    /// placed like [`Actor::Mesh`] at `offset` from the parent's top left.
+    /// Only drawn when the backend's capabilities report `custom_shaders`.
+    Shaded {
+        offset: [f32; 2],
+        shader: deadlib_render_core::shader::ShaderId,
+        vertices: Arc<[deadlib_render_core::shader::ShaderVertex]>,
+        params: deadlib_render_core::shader::ShaderParams,
+        textures: [TextureHandle; 2],
+        blend: deadlib_render_core::shader::ShaderBlend,
+        /// Multiplies the shader's output (straight RGBA).
+        tint: [f32; 4],
+        visible: bool,
+        z: i16,
+    },
+
     /// Dynamic untextured mesh backed by storage retained by its owner across frames.
     /// The owner must not mutate the buffer while any cloned actor is live.
     ReusableMesh {
@@ -873,6 +889,7 @@ impl Actor {
             | Self::SharedCamera { children, .. } => children.iter().all(Self::retained_static),
             Self::Shadow { child, .. } => child.retained_static(),
             Self::Mesh { .. }
+            | Self::Shaded { .. }
             | Self::ReusableMesh { .. }
             | Self::TexturedMesh { .. }
             | Self::ReusableTexturedMesh { .. }
@@ -902,7 +919,7 @@ impl Actor {
                 color[3] *= alpha;
                 shadow_color[3] *= alpha;
             }
-            Self::Mesh { tint, .. } => tint[3] *= alpha,
+            Self::Mesh { tint, .. } | Self::Shaded { tint, .. } => tint[3] *= alpha,
             Self::ReusableMesh { tint, .. } => tint[3] *= alpha,
             Self::TexturedMesh { tint, glow, .. }
             | Self::ReusableTexturedMesh { tint, glow, .. } => {
@@ -986,7 +1003,7 @@ pub fn actor_tree_stats(actors: &[Actor]) -> ActorTreeStats {
                     .text_chars
                     .saturating_add(saturating_u32(content.len()));
             }
-            Actor::Mesh { .. } | Actor::ReusableMesh { .. } => {
+            Actor::Mesh { .. } | Actor::ReusableMesh { .. } | Actor::Shaded { .. } => {
                 stats.meshes = stats.meshes.saturating_add(1);
             }
             Actor::TexturedMesh { .. } | Actor::ReusableTexturedMesh { .. } => {

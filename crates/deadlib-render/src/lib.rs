@@ -372,6 +372,26 @@ impl Backend {
         }
     }
 
+    /// Make a theme shader drawable (`DrawOp::Shader` runs naming its id).
+    /// Backends without `custom_shaders` accept and ignore it, so a theme can
+    /// register unconditionally and fall back on the capability alone.
+    ///
+    /// # Errors
+    /// The shader did not translate or compile on this backend; the message
+    /// names the stage and the compiler's complaint.
+    pub fn register_shader(
+        &mut self,
+        source: &deadlib_render_core::shader::ShaderSource,
+    ) -> Result<(), Box<dyn Error>> {
+        match &mut self.0 {
+            BackendImpl::OpenGL(state) => opengl::register_shader(state, source)?,
+            BackendImpl::Software(state) => software::register_shader(state, source),
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// What the active backend supports beyond the shared baseline.
     ///
     /// OpenGL and the software renderer sample engine-built mip chains;

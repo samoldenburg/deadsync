@@ -29,6 +29,8 @@ pub struct Capabilities {
     pub sdf_sprites: bool,
     /// Largest texture side the device accepts, when the backend knows it.
     pub max_texture_size: Option<u32>,
+    /// Theme shaders (`DrawOp::Shader`, see [`crate::shader`]).
+    pub custom_shaders: bool,
 }
 
 impl Capabilities {
@@ -42,6 +44,7 @@ impl Capabilities {
         render_targets: true,
         sdf_sprites: false,
         max_texture_size: None,
+        custom_shaders: false,
     };
 }
 

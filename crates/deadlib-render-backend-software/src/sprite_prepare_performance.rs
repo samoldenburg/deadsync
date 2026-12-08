@@ -212,6 +212,8 @@ fn frame(count: usize, kind: Kind) -> RenderFrame {
         mesh_vertices: Vec::new(),
         tmesh_instances: Vec::new(),
         tmesh_geometries: Vec::new(),
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![DrawOp::Sprite(SpriteRun {
             instance_start: 0,
             instance_count: count as u32,

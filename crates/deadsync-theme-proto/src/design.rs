@@ -10,6 +10,8 @@ use image::{Rgba, RgbaImage};
 use std::sync::Arc;
 
 mod crisp;
+pub mod graph;
+pub use graph::{AreaChart, area_chart};
 pub use crisp::{
     FONT_TIERS, UI_FACES, UiFace, burst_round, device_scale, font_for_size, glow_rounded, hairline, image,
     image_tinted, outline, quad_rotated, rounded, rounded_outline_mesh, rounded_rect_mesh, shadow_rounded, snap,
@@ -17,7 +19,7 @@ pub use crisp::{
 };
 pub use crisp::{UI_FONT_AUTHORED_PX, image_fade, select_ui_face, ui_face, ui_font_sheets, ui_fonts, quad_rotated_add, rounded_fade, rounded_fade_mesh};
 pub use crisp::{Branch, Frost, Ink, field, glass, glass_card, pool, rim, rounded_vfade, tree};
-pub use crisp::{set_single_tier, single_tier, slant, slant_glow, slant_outline};
+pub use crisp::{set_single_tier, single_tier, slant, slant_glow, slant_outline, slant_wash, mesh_add, threads_add};
 
 // ---- colour ---------------------------------------------------------------
 pub type Rgb = [f32; 3];
@@ -46,6 +48,12 @@ pub const JUDGMENTS: [Rgb; 7] = [
     rgb8(0xFF, 0x30, 0x30),
 ];
 pub const FAILED: Rgb = JUDGMENTS[6];
+
+// ---- shape ----------------------------------------------------------------
+/// The one slant: a shape leans by `SLANT` x its height (16.7 degrees), a
+/// vertical mark's top is cut by `SLANT` x its width, and things that arrive
+/// travel along the same line.
+pub const SLANT: f32 = 0.3;
 
 // ---- type -----------------------------------------------------------------
 /// The UI text face: Pretendard JP 500 and 700 (`assets/fonts/proto/ptjp-*`).
@@ -477,7 +485,7 @@ pub fn panel_textured(actors: &mut Vec<Actor>, r: Rect, radius: f32, c: [f32; 4]
 #[allow(clippy::too_many_arguments)]
 pub fn triangles(actors: &mut Vec<Actor>, w: f32, h: f32, t: f32, shift: [f32; 2], color: Rgb, energy: f32, z: i16) {
     const COUNT: u32 = 34;
-    for i in 0..COUNT {
+    let items = (0..COUNT).map(|i| {
         // Cheap fixed hashes give every triangle its own lane, size and pace.
         let hash = |salt: u32| (i.wrapping_mul(2_654_435_761).wrapping_add(salt.wrapping_mul(40_503)) >> 8) as f32 / 16_777_216.0;
         let size = hash(1).mul_add(150.0, 36.0);
@@ -489,11 +497,11 @@ pub fn triangles(actors: &mut Vec<Actor>, w: f32, h: f32, t: f32, shift: [f32; 2
         let x = hash(4) * (w + size) - size * 0.5 + (t * 0.25 + hash(5) * 6.3).sin() * 10.0 + shift[0] * depth;
         let y = y + shift[1] * depth;
         let alpha = hash(6).mul_add(0.07, 0.035) * energy.mul_add(0.9, 1.0);
-        actors.push(act!(sprite(TEX_TRIANGLE):
-            align(0.5, 0.5): xy(x, y): zoomto(size, size): blend(add):
-            diffuse(color[0], color[1], color[2], alpha): z(z)
-        ));
-    }
+        (x, y, size, alpha)
+    });
+    // Brighter toward the apex, as the old texture was; antialiased mesh
+    // edges instead of a 256 px texture shrunk without mips.
+    crisp::triangles_add(actors, items, 0.25, color, z);
 }
 
 /// A left-to-right highlight over `r`, to give flat fills some life.
@@ -743,86 +751,6 @@ fn push_quad(out: &mut Vec<MeshVertex>, p: [[f32; 2]; 4], c: [[f32; 4]; 4]) {
     }
 }
 
-/// A chart of one series over time, ready to draw: a gradient fill under
-/// a line, both in a `w` by `h` box with the baseline at the bottom.
-pub struct AreaChart {
-    pub fill: Mesh,
-    pub line: Mesh,
-    /// Position of the highest point, in box pixels.
-    pub peak: [f32; 2],
-    /// The line's points, left to right, in box pixels.
-    pub points: Vec<[f32; 2]>,
-    /// The value the top of the box represents (a round number above the peak).
-    pub ceiling: f32,
-}
-
-/// Build an [`AreaChart`] from `(time, value)` samples spanning `first` to
-/// `last`. Each sample holds until the next; columns take the highest
-/// value they cover, so a one-measure burst keeps its full height, and
-/// the result is only lightly softened.
-pub fn area_chart(samples: &[(f32, f32)], first: f32, last: f32, w: f32, h: f32, color: Rgb) -> Option<AreaChart> {
-    const COLUMNS: usize = 180;
-    let span = last - first;
-    let top = samples.iter().map(|s| s.1).fold(0.0_f32, f32::max);
-    if samples.len() < 2 || span <= 0.0 || top <= 0.0 {
-        return None;
-    }
-    let column = |time: f32| ((time - first) / span * COLUMNS as f32).clamp(0.0, COLUMNS as f32);
-    let mut columns = [0.0_f32; COLUMNS];
-    for (n, (time, value)) in samples.iter().enumerate() {
-        let end = samples.get(n + 1).map_or(last, |next| next.0);
-        let (from, to) = (column(*time).floor() as usize, (column(end).ceil() as usize).max(column(*time) as usize + 1));
-        for c in &mut columns[from.min(COLUMNS - 1)..to.min(COLUMNS)] {
-            *c = c.max(*value);
-        }
-    }
-    // One light pass takes the stair edges off without flattening bursts.
-    let pass = |values: &[f32], f: &dyn Fn(f32, f32, f32) -> f32| -> Vec<f32> {
-        (0..values.len())
-            .map(|i| f(values[i.saturating_sub(1)], values[i], values[(i + 1).min(values.len() - 1)]))
-            .collect()
-    };
-    let smooth = pass(&columns, &|a, b, c| b.mul_add(0.6, (a + c) * 0.2));
-    let step = if top > 16.0 { 8.0 } else if top > 8.0 { 4.0 } else { 2.0 };
-    let ceiling = (top / step).ceil() * step;
-    let points: Vec<[f32; 2]> = smooth
-        .iter()
-        .enumerate()
-        .map(|(i, v)| [i as f32 / (COLUMNS - 1) as f32 * w, h - (v / ceiling).min(1.0) * h])
-        .collect();
-    let (strong, faint) = (with_alpha(color, 0.62), with_alpha(color, 0.1));
-    let mut fill = Vec::with_capacity(COLUMNS * 6);
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        // Fade toward the baseline in proportion to height, so tall
-        // sections read as denser than short ones.
-        let shade = |y: f32| {
-            let t = 1.0 - y / h;
-            [strong[0], strong[1], strong[2], t.mul_add(strong[3] - faint[3], faint[3])]
-        };
-        push_quad(&mut fill, [a, b, [b[0], h], [a[0], h]], [shade(a[1]), shade(b[1]), faint, faint]);
-    }
-    let peak = points.iter().copied().fold(points[0], |best, p| if p[1] < best[1] { p } else { best });
-    Some(AreaChart {
-        fill: fill.into(),
-        line: deadlib_present::line::build_graph_line_mesh(&points, 1.8, with_alpha(mix(color, TEXT, 0.35), 1.0)),
-        peak,
-        ceiling,
-        points,
-    })
-}
-
-impl AreaChart {
-    /// The line's height (box pixels from the top) at `x` along the box.
-    pub fn height_at(&self, x: f32) -> f32 {
-        let p = &self.points;
-        let i = p.partition_point(|q| q[0] < x).clamp(1, p.len() - 1);
-        let (a, b) = (p[i - 1], p[i]);
-        let t = if b[0] > a[0] { ((x - a[0]) / (b[0] - a[0])).clamp(0.0, 1.0) } else { 0.0 };
-        (b[1] - a[1]).mul_add(t, a[1])
-    }
-}
-
 /// A ring of `radius` and `thickness` filled clockwise from the top for
 /// `fraction` of the way round, in a box of `radius * 2` square.
 pub fn ring_mesh(radius: f32, thickness: f32, fraction: f32, color: [f32; 4]) -> Mesh {
@@ -854,14 +782,11 @@ pub fn ring_mesh_hard(radius: f32, thickness: f32, fraction: f32, color: [f32; 4
 pub fn meter(actors: &mut Vec<Actor>, r: Rect, caption: &str, value: &str, fraction: f32, color: Rgb, alpha: f32, z: i16) {
     Label::new(caption, LABEL, TEXT_DIM).alpha(alpha).draw(actors, r.x, r.y + 6.0, z);
     Label::new(value, LABEL, TEXT).bold().alpha(alpha).align(Align::Right).draw(actors, r.x + r.w, r.y + 6.0, z);
-    let track = Rect::new(r.x, r.y + 15.0, r.w, 4.0);
     let mut back = SURFACE_RAISED;
     back[3] *= alpha;
-    panel(actors, track, 2.0, back, z);
-    let fill = fraction.clamp(0.0, 1.0) * r.w;
-    if fill > 0.5 {
-        panel(actors, Rect::new(track.x, track.y, fill.max(4.0), 4.0), 2.0, with_alpha(color, alpha), z + 1);
-    }
+    let mut sketch = graph::Sketch::with_capacity(160);
+    sketch.track(Rect::new(r.x, r.y + 15.0, r.w, 4.0), fraction, 4.0, back, with_alpha(color, alpha));
+    sketch.draw(actors, z);
 }
 
 #[cfg(test)]

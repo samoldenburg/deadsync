@@ -350,6 +350,13 @@ fn tab_rects(area: Rect, count: usize) -> impl Iterator<Item = Rect> {
     (0..count).map(move |i| Rect::new(x + i as f32 * TAB_W, area.y + 8.0, TAB_W, TAB_H))
 }
 
+/// The track holding `count` tabs on a pane in `area`, if there are any.
+pub fn tab_track(area: Rect, count: usize) -> Option<Rect> {
+    let rects: Vec<Rect> = tab_rects(area, count).collect();
+    let (first, last) = (rects.first()?, rects.last()?);
+    Some(Rect::new(first.x, first.y, last.x + last.w - first.x, TAB_H))
+}
+
 /// The tab under (`x`, `y`) for a pane resting in `area`.
 pub fn tab_at(area: Rect, tabs: &[Kind], x: f32, y: f32) -> Option<Kind> {
     tab_rects(area, tabs.len())
@@ -451,8 +458,11 @@ fn brand_mark(actors: &mut Vec<Actor>, area: Rect, service: Service, a: f32) {
             x + w + 6.0
         }
         Service::GrooveStats => {
+            // Placed on the device pixel grid; the logo is mipped (see
+            // `mips`), so shrinking its 128 px down to 14 does not alias.
+            let (left, top) = ds::snap(x, cy - 7.0);
             actors.push(act!(sprite("GrooveStats.png"):
-                align(0.5, 0.5): xy(x + 7.0, cy): zoomto(14.0, 14.0): diffuse(1.0, 1.0, 1.0, a): z(6)
+                align(0.0, 0.0): xy(left, top): zoomto(14.0, 14.0): diffuse(1.0, 1.0, 1.0, a): z(6)
             ));
             x + 20.0
         }

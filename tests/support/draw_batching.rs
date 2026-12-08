@@ -47,6 +47,8 @@ pub fn fixture(kind: usize, blend: BlendMode, depth: bool, glow: bool) -> Render
                 ..Default::default()
             }))),
         }],
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: Vec::new(),
     };
     for i in 0..4u32 {
@@ -123,6 +125,7 @@ pub fn coalesce(f: &RenderFrame) -> RenderFrame {
         DrawOp::Sprite(r) => r.instance_count = 3,
         DrawOp::Mesh(r) => r.vertex_count = 18,
         DrawOp::TexturedMesh(r) => r.instance_count = 3,
+        DrawOp::Shader(r) => r.vertex_count = 18,
     }
     result.ops.drain(1..3);
     result
@@ -144,6 +147,8 @@ pub fn offscreen(mut f: RenderFrame) -> RenderFrame {
         mesh_vertices: std::mem::take(&mut f.mesh_vertices),
         tmesh_instances: std::mem::take(&mut f.tmesh_instances),
         tmesh_geometries: std::mem::take(&mut f.tmesh_geometries),
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: std::mem::take(&mut f.ops),
     };
     f.render_targets.push(target);

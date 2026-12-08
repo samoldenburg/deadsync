@@ -135,7 +135,7 @@ fn fixture(c: &Case) -> Fixture {
 fn draw<const OLD: bool>(
     c: &Case,
     f: &Fixture,
-    writer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    writer: &mut impl PixelWriter,
     depth: &mut DepthRows<'_>,
 ) -> u32 {
     let sampler = SamplerDesc {

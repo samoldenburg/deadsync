@@ -8,6 +8,7 @@ pub mod lobbies;
 pub mod pack_archive;
 pub mod pack_page;
 pub mod player_leaderboards;
+pub mod arrowcloud_packs;
 pub mod popular_packs;
 pub mod rip_packs;
 pub mod runtime;

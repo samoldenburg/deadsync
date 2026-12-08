@@ -828,6 +828,8 @@ fn draw_inner(
                 );
                 vertices_drawn = vertices_drawn.saturating_add(run.vertex_count);
             }
+            // Theme shaders are not supported here (capabilities say so).
+            DrawOp::Shader(_) => {}
             DrawOp::TexturedMesh(run) => {
                 let Some(source) = state.uploads.source(run.geometry) else {
                     continue;
@@ -1517,6 +1519,8 @@ fn record_offscreen_pass(
                 );
                 vertices_drawn = vertices_drawn.saturating_add(run.vertex_count);
             }
+            // Theme shaders are not supported here (capabilities say so).
+            DrawOp::Shader(_) => {}
             DrawOp::TexturedMesh(run) => {
                 let Some(source) = uploads.source(run.geometry) else {
                     continue;

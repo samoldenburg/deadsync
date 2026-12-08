@@ -74,6 +74,7 @@ fn song_lua_player_y_fold_actor_in_place(actor: &mut Actor, pivot_x: f32, cos_y:
     match actor {
         Actor::Sprite { offset, .. }
         | Actor::Mesh { offset, .. }
+        | Actor::Shaded { offset, .. }
         | Actor::ReusableMesh { offset, .. }
         | Actor::TexturedMesh { offset, .. }
         | Actor::ReusableTexturedMesh { offset, .. }

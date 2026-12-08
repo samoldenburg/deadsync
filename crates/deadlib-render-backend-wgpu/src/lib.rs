@@ -1577,6 +1577,8 @@ fn record_draw_ops<'pass, T: TextureLookup + ?Sized>(
             tmesh_buffer_cache.reset();
         }
         match op {
+            // Theme shaders are not supported here (capabilities say so).
+            DrawOp::Shader(_) => {}
             DrawOp::Sprite(run) => {
                 let Some(tex) = resolved_texture(state, textures, run.texture_handle) else {
                     continue;

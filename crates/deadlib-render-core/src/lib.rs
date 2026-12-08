@@ -1,6 +1,7 @@
 mod capabilities;
 mod frame;
 pub mod mipmap;
+pub mod shader;
 #[cfg(any(test, feature = "test-util"))]
 pub mod frame_compare;
 

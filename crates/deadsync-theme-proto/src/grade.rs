@@ -192,12 +192,14 @@ fn star_mesh(r: f32, feather: f32) -> ds::Mesh {
         (0..n)
             .map(|i| {
                 let (p, prev, next) = (points[i], points[(i + n - 1) % n], points[(i + 1) % n]);
-                // Outward normals of the two edges (the ring runs clockwise
-                // on screen, y down).
+                // Outward normals of the two edges: the ring runs clockwise
+                // on screen (y down), so outward is the edge turned
+                // anticlockwise. (It was turned the other way, which put
+                // the feather inside the solid fill and left hard edges.)
                 let normal = |a: [f32; 2], b: [f32; 2]| {
                     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
                     let len = dx.hypot(dy).max(1e-6);
-                    [-dy / len, dx / len]
+                    [dy / len, -dx / len]
                 };
                 let (n1, n2) = (normal(prev, p), normal(p, next));
                 let (mx, my) = (n1[0] + n2[0], n1[1] + n2[1]);
@@ -220,4 +222,28 @@ fn star_mesh(r: f32, feather: f32) -> ds::Mesh {
         out.extend([v(inner[i], 1.0), v(outer[j], 0.0), v(inner[j], 1.0)]);
     }
     out.into()
+}
+
+#[cfg(test)]
+mod star_tests {
+    use super::star_mesh;
+
+    #[test]
+    fn the_feather_is_outside_the_fill() {
+        let (r, feather) = (10.0, 0.5);
+        let mesh = star_mesh(r, feather);
+        let reach = |v: &deadlib_present::render::MeshVertex| (v.pos[0] - r).hypot(v.pos[1] - r);
+        let far = mesh.iter().map(reach).fold(0.0_f32, f32::max);
+        // The outermost points are clear and lie past the star's tips;
+        // every solid point lies within them.
+        for v in mesh.iter() {
+            if (reach(v) - far).abs() < 1e-4 {
+                assert_eq!(v.color[3], 0.0);
+            }
+            if v.color[3] > 0.99 {
+                assert!(reach(v) <= r + 1e-3, "a solid point at {:?} is outside the star", v.pos);
+            }
+        }
+        assert!(far > r);
+    }
 }

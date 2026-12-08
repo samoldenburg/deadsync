@@ -26,6 +26,7 @@ mod song_lua;
 mod style;
 mod timing_labels;
 mod transforms;
+pub mod skin_draw;
 
 pub use actor_builder::{
     BuiltNotefield, CapturedActorScratch, CapturedActorSource, NotefieldFrameFeatures,
