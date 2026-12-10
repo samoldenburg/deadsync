@@ -10061,13 +10061,23 @@ fn dispatch_menu_action(
         select_music_menu::Action::ToggleRequests => {
             // The menu relabels when the server's answer comes back.
             if let Some(open) = requests::toggled_open(state) {
-                queue_online(state, crate::SimplyLoveOnlineRequest::SetRequestlineOpen(open));
+                queue_online(
+                    state,
+                    crate::SimplyLoveOnlineRequest::Requestline(
+                        crate::SimplyLoveRequestlineRequest::SetOpen { open },
+                    ),
+                );
             }
             ThemeEffect::None
         }
         select_music_menu::Action::CancelRequest => {
             if let Some(id) = requests::cancel_highlighted(state) {
-                queue_online(state, crate::SimplyLoveOnlineRequest::RemoveRequest(id));
+                queue_online(
+                    state,
+                    crate::SimplyLoveOnlineRequest::Requestline(
+                        crate::SimplyLoveRequestlineRequest::Remove { id },
+                    ),
+                );
             }
             hide_select_music_menu(state);
             ThemeEffect::None

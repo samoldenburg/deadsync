@@ -209,11 +209,16 @@ pub enum OnlineRequest {
         item_id: String,
         type_id: u8,
     },
-    /// Requestline's in-game switch: open or close the page's requests.
-    SetRequestlineOpen(bool),
-    /// Requestline: take a request off the queue without playing it.
-    RemoveRequest(String),
+    Requestline(RequestlineRequest),
     FetchGrade(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestlineRequest {
+    /// Open or close the page's requests.
+    SetOpen { open: bool },
+    /// Take a request off the queue without playing it.
+    Remove { id: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

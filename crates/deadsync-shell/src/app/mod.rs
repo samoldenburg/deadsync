@@ -255,6 +255,7 @@ use deadsync_theme::app_requests::{
     OnlineRequest,
     ProfileImportEvent,
     QrLoginService,
+    RequestlineRequest,
     RuntimeRequest,
     SyncEvent,
     SyncOwner,
@@ -6750,14 +6751,15 @@ impl App {
                     deadsync_online::srpg_shop::runtime_purchase(shop_id, item_id, type_id);
                     Vec::new()
                 }
-                RuntimeRequest::Online(OnlineRequest::SetRequestlineOpen(
-                    open,
-                )) => {
-                    deadsync_online::requestline::set_requests_open(open);
-                    Vec::new()
-                }
-                RuntimeRequest::Online(OnlineRequest::RemoveRequest(id)) => {
-                    deadsync_online::requestline::remove_request(id);
+                RuntimeRequest::Online(OnlineRequest::Requestline(request)) => {
+                    match request {
+                        RequestlineRequest::SetOpen { open } => {
+                            deadsync_online::requestline::set_requests_open(open);
+                        }
+                        RequestlineRequest::Remove { id } => {
+                            deadsync_online::requestline::remove_request(id);
+                        }
+                    }
                     Vec::new()
                 }
             },
