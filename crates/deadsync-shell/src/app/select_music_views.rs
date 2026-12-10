@@ -11,8 +11,8 @@ use deadsync_theme_simply_love::screens::select_music;
 use deadsync_theme_simply_love::views::{
     SelectMusicDownloadView, SelectMusicLeaderboardRequest, SelectMusicLeaderboardSideView,
     SelectMusicLeaderboardView, SelectMusicPadProfileView, SelectMusicPolicyView,
-    SelectMusicProfileView, SelectMusicRuntimeView, SelectMusicScoreboxRequest,
-    SelectMusicRequestlineView, SelectMusicSessionView, SelectMusicSettingsView,
+    SelectMusicProfileView, SelectMusicRequestlineView, SelectMusicRuntimeView,
+    SelectMusicScoreboxRequest, SelectMusicSessionView, SelectMusicSettingsView,
 };
 use std::{sync::Arc, time::Instant};
 

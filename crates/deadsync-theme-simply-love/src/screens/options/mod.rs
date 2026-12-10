@@ -127,8 +127,8 @@ use render::*;
 
 // Public API re-exports
 pub use download_packs::sync_stepmaniaonline;
-pub use requestline::sync_requestline_status;
 pub use input::handle_input;
+pub use requestline::sync_requestline_status;
 pub use layout::clear_submenu_row_layout_cache;
 pub use render::{
     clear_description_layout_cache, clear_render_cache, get_actors, push_actors,

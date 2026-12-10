@@ -129,7 +129,11 @@ impl ChipLayout {
             name_end: name_w.mul_add(name_zoom, margin_x),
             count_w: count_w * COUNT_ZOOM,
             label_w: label_w * LABEL_ZOOM,
-            icon_zoom: if icon_h > 0.0 { ICON_SIZE / icon_h } else { 0.0 },
+            icon_zoom: if icon_h > 0.0 {
+                ICON_SIZE / icon_h
+            } else {
+                0.0
+            },
         }
     }
 }

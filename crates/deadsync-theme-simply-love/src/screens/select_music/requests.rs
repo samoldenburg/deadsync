@@ -308,7 +308,10 @@ pub(super) fn highlighted_item(state: &State) -> Option<select_music_menu::Item>
         bottom_label: TextContent::Shared(crate::i18n::tr_fmt(
             "SelectMusicMenu",
             "RequestTitleFor",
-            &[("title", entry.title.as_str()), ("name", entry.name.as_str())],
+            &[
+                ("title", entry.title.as_str()),
+                ("name", entry.name.as_str()),
+            ],
         )),
         action: select_music_menu::Action::CancelRequest,
     })
@@ -322,9 +325,9 @@ pub(super) fn menu_items(state: &State) -> Option<Vec<select_music_menu::Item>> 
         // Not connected: say why, and offer nothing to do.
         return Some(vec![Item {
             top_label: TextContent::Static("Requestline"),
-            bottom_label: TextContent::Shared(crate::screens::components::shared::requestline_style::status_label(
-                &view.status,
-            )),
+            bottom_label: TextContent::Shared(
+                crate::screens::components::shared::requestline_style::status_label(&view.status),
+            ),
             action: Action::RequestlineStatus,
         }]);
     };
@@ -346,7 +349,10 @@ pub(super) fn menu_items(state: &State) -> Option<Vec<select_music_menu::Item>> 
             Some(entry) => TextContent::Shared(crate::i18n::tr_fmt(
                 "SelectMusicMenu",
                 "NextRequest",
-                &[("title", entry.title.as_str()), ("name", entry.name.as_str())],
+                &[
+                    ("title", entry.title.as_str()),
+                    ("name", entry.name.as_str()),
+                ],
             )),
             None if queue.is_empty() => TextContent::Static("Queue is empty"),
             None => TextContent::Static("None of these are in your library"),
