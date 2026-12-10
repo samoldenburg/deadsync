@@ -21808,8 +21808,6 @@ mod tests {
         let queue = view.queue.as_mut().map(Arc::make_mut).unwrap();
         queue.entries[0].chart = Some(deadsync_online::requestline::RequestedChart {
             hash: "test-0007-3".to_owned(),
-            difficulty: Some("hard".to_owned()),
-            meter: Some(9),
         });
         super::requests::apply_view(&mut state, view);
         assert!(super::requests::play_next(&mut state));

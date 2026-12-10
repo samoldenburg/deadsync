@@ -395,8 +395,8 @@ impl App {
         let requestline = {
             let config = config::runtime::get();
             let enabled = config.enable_arrowcloud && config.requestline.enabled;
-            let status = deadsync_online::requestline::status();
-            let generation = deadsync_online::requestline::queue_generation();
+            let status = self.requestline.status().clone();
+            let generation = self.requestline.queue_generation();
             let side = config.requestline.side;
             let icon = deadsync_theme_simply_love::screens::components::shared::requestline_style::chip_icon(
                 config.requestline.visual,
@@ -415,7 +415,7 @@ impl App {
                 generation,
                 // The snapshot may be newer than `generation`; the next frame
                 // sees the counter moved and sends it again.
-                queue: deadsync_online::requestline::queue_snapshot(),
+                queue: self.requestline.queue_snapshot(),
                 side,
                 icon,
             })

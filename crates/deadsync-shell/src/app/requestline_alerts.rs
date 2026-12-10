@@ -40,7 +40,7 @@ impl Titles {
             .iter()
             .flat_map(|pack| pack.songs.iter())
             .find(|song| {
-                deadsync_online::requestline::song_id(&song.simfile_path).as_deref()
+                deadsync_online::lobby_selection::song_path(song).as_deref()
                     == Some(entry.song_id.as_str())
             })
             .map(|song| (song.display_title(false).to_owned(), song.display_title(true).to_owned()));
@@ -163,7 +163,7 @@ impl App {
         let options = deadsync_config::runtime::get().requestline;
         let in_song = self.state.screens.current_screen == CurrentScreen::Gameplay;
         // Always drained, so turning alerts on later doesn't replay old ones.
-        let fresh = deadsync_online::requestline::take_new_requests();
+        let fresh = self.requestline.take_new_requests();
         let alerts = &mut self.requestline_alerts;
         let now_due = alerts.arrive(&fresh, &options, in_song, now);
         let held_due = alerts.release(&options, in_song);
