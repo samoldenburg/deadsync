@@ -77,7 +77,7 @@ use deadsync_profile_gameplay::gameplay_play_style_from_profile;
 use deadsync_profile_gameplay::stage_charts::{SelectMusicJoinContext, select_music_join_charts};
 use deadsync_score as score_data;
 use deadsync_simfile::bpm::{BpmTimeline, beat_at_sec_from_bpms, sec_at_beat_from_bpms};
-use deadsync_simfile::playlist::song_pack_and_dir_name;
+use deadsync_simfile::playlist::{PlaylistSongLookup, song_pack_and_dir_name};
 use deadsync_simfile::song_sort::{
     GroupedSongs, SongSortGroup, alpha_group_char, artist_grouped_songs, bpm_grouped_songs,
     genre_grouped_songs, length_grouped_songs, meter_grouped_songs, song_title_cmp,
@@ -102,10 +102,11 @@ mod pack_sync;
 mod playlists;
 #[path = "select_music/requests.rs"]
 mod requests;
-pub use requests::requestline_view_stale;
-use playlists::{PlaylistCacheEntry, build_playlist_library, lobby_song_path};
+use playlists::{
+    PlaylistCacheEntry, build_playlist_library, build_playlist_song_lookup, lobby_song_path,
+};
 #[cfg(test)]
-use playlists::{build_playlist_entries_from_text, build_playlist_song_lookup};
+use playlists::build_playlist_entries_from_text;
 #[path = "select_music/sync_graph.rs"]
 mod sync_graph;
 use sync_graph::{
@@ -1769,6 +1770,11 @@ pub struct State {
     joined_favorites_entries: Arc<[MusicWheelEntry]>,
     playlist_entries: Arc<[MusicWheelEntry]>,
     playlist_library: Vec<PlaylistCacheEntry>,
+    /// Resolves `Pack/SongDir` lines against this screen's catalog for
+    /// playlists and Requestline. Built during init when there are playlists,
+    /// else on the first request; a library reload builds a new screen, and
+    /// with it a new lookup.
+    song_lookup: Option<PlaylistSongLookup>,
     /// Requestline's queue as a wheel view, and what the menu says about it.
     requests: requests::Requests,
     playlist_views: Vec<SelectMusicPlaylistView>,
@@ -3680,9 +3686,12 @@ fn refresh_popularity_cache(state: &mut State) {
 }
 
 fn apply_wheel_sort(state: &mut State, sort_mode: WheelSortMode) {
-    // Favorites are mutable while this sort is active, so selecting the same
-    // player's Favorites again must still rebuild the wheel.
-    if state.sort_mode == sort_mode && !matches!(sort_mode, WheelSortMode::Favorites(_)) {
+    // Favorites are mutable while this sort is active, and the playlist sort
+    // shows whichever playlist is active, so applying either again must still
+    // rebuild the wheel.
+    if state.sort_mode == sort_mode
+        && !matches!(sort_mode, WheelSortMode::Favorites(_) | WheelSortMode::Playlist)
+    {
         return;
     }
 
@@ -4121,11 +4130,11 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         &init_view.favorites,
     )
     .into();
-    let playlist_library = build_playlist_library(
-        &all_entries,
-        &init_view.playlists,
-        &init_view.song_scan_roots,
-    );
+    let song_lookup = (!init_view.playlists.is_empty())
+        .then(|| build_playlist_song_lookup(&all_entries, &init_view.song_scan_roots));
+    let playlist_library = song_lookup.as_ref().map_or_else(Vec::new, |lookup| {
+        build_playlist_library(&init_view.playlists, lookup)
+    });
 
     let mut known_packs = init_view.known_packs;
     let (new_pack_names, pending_profile) = sync_new_pack_names(
@@ -4189,6 +4198,7 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         top_grades_p2_entries,
         joined_favorites_entries,
         playlist_entries: Arc::from([]),
+        song_lookup,
         requests: requests::Requests::default(),
         playlist_library,
         playlist_views: init_view.playlists,
@@ -4448,6 +4458,7 @@ pub fn init_placeholder() -> State {
         top_grades_p2_entries: Arc::from([]),
         joined_favorites_entries: Arc::from([]),
         playlist_entries: Arc::from([]),
+        song_lookup: None,
         requests: requests::Requests::default(),
         playlist_library: Vec::new(),
         playlist_views: Vec::new(),
@@ -5553,7 +5564,7 @@ fn build_select_music_menu(state: &State) -> select_music_menu::MenuLists {
 
     let mut standalone = Vec::with_capacity(10);
     standalone.push(select_music_menu::ITEM_GO_BACK);
-    standalone.extend(requests::highlighted_items(state));
+    standalone.extend(requests::highlighted_item(state));
     if state.policy.profile_switch {
         standalone.push(select_music_menu::ITEM_SWITCH_PROFILE);
     }
@@ -6075,17 +6086,7 @@ fn focus_pack_from_search(state: &mut State, pack_name: &Arc<str>) {
 
 fn focus_song_from_search(state: &mut State, song: &Arc<SongData>) {
     if let Some(index) = song_entry_index(&state.entries, song) {
-        state.selected_index = index;
-        state.time_since_selection_change = 0.0;
-        state.wheel_offset_from_selection = 0.0;
-        state.last_requested_banner_source = None;
-        state.last_requested_cdtitle_source = None;
-        state.last_requested_folder_stats_banner_source = None;
-        clear_wheel_item_bg(state);
-        state.cdtitle_spin_elapsed = 0.0;
-        state.cdtitle_anim_elapsed = 0.0;
-        state.last_requested_chart_hash = None;
-        state.last_requested_chart_hash_p2 = None;
+        focus_wheel_index(state, index);
         return;
     }
 
@@ -6094,17 +6095,7 @@ fn focus_song_from_search(state: &mut State, song: &Arc<SongData>) {
         state.expanded_pack_name = Some(group_name);
         rebuild_displayed_entries(state);
         if let Some(index) = song_entry_index(&state.entries, song) {
-            state.selected_index = index;
-            state.time_since_selection_change = 0.0;
-            state.wheel_offset_from_selection = 0.0;
-            state.last_requested_banner_source = None;
-            state.last_requested_cdtitle_source = None;
-            state.last_requested_folder_stats_banner_source = None;
-            clear_wheel_item_bg(state);
-            state.cdtitle_spin_elapsed = 0.0;
-            state.cdtitle_anim_elapsed = 0.0;
-            state.last_requested_chart_hash = None;
-            state.last_requested_chart_hash_p2 = None;
+            focus_wheel_index(state, index);
             return;
         }
     }
@@ -6116,13 +6107,15 @@ fn focus_song_from_search(state: &mut State, song: &Arc<SongData>) {
         state.expanded_pack_name = Some(group_name);
         rebuild_displayed_entries(state);
     }
-    if let Some(index) = song_entry_index(&state.entries, song) {
-        state.selected_index = index;
-    } else {
-        state.selected_index = state
-            .selected_index
-            .min(state.entries.len().saturating_sub(1));
-    }
+    let index = song_entry_index(&state.entries, song)
+        .unwrap_or_else(|| state.selected_index.min(state.entries.len().saturating_sub(1)));
+    focus_wheel_index(state, index);
+}
+
+/// Put the wheel on `index` of the displayed entries at once, without a
+/// scroll, and drop media requested for the previous selection.
+fn focus_wheel_index(state: &mut State, index: usize) {
+    state.selected_index = index;
     state.time_since_selection_change = 0.0;
     state.wheel_offset_from_selection = 0.0;
     state.last_requested_banner_source = None;
@@ -7393,6 +7386,7 @@ fn refresh_after_reload(state: &mut State, song_packs: Vec<SongPack>) {
     refreshed.ready_song_reload_dirs = ready_song_reload_dirs;
     refreshed.song_search_generation = song_search_generation;
 
+    requests::carry_over(state, &mut refreshed);
     if sort_mode != refreshed.sort_mode {
         apply_wheel_sort(&mut refreshed, sort_mode);
     }
@@ -7587,6 +7581,7 @@ fn refresh_after_style_switch(state: &mut State) {
     refreshed.ready_song_reload_dirs = ready_song_reload_dirs;
     refreshed.song_search_generation = song_search_generation;
 
+    requests::carry_over(state, &mut refreshed);
     if sort_mode != refreshed.sort_mode {
         apply_wheel_sort(&mut refreshed, sort_mode);
     }
@@ -7697,7 +7692,7 @@ const fn steps_index_for_side(
     }
 }
 
-pub(super) const fn set_steps_index_for_side(
+const fn set_steps_index_for_side(
     state: &mut State,
     play_style: profile_data::PlayStyle,
     side: profile_data::PlayerSide,
@@ -10085,9 +10080,6 @@ fn dispatch_menu_action(
         select_music_menu::Action::RequestlineStatus => ThemeEffect::None,
         select_music_menu::Action::SortByPlaylist(id) => {
             state.active_playlist_id = Some(id);
-            if state.sort_mode == WheelSortMode::Playlist {
-                state.sort_mode = WheelSortMode::Group;
-            }
             apply_wheel_sort(state, WheelSortMode::Playlist);
             hide_select_music_menu(state);
             ThemeEffect::None
@@ -13172,21 +13164,18 @@ pub fn push_actors(
     );
     push_sl_select_music_bg_flash(actors, state.selection_animation_timer);
 
-    screen_bars::push(
-        actors,
-        labels.title.as_ref(),
-        std::array::from_fn(|idx| screen_bars::Player {
-            joined: state.session.joined[idx],
-            guest: state.session.guest[idx],
-            display_name: &state.profiles.display_names[idx],
-            avatar_texture_key: state.profiles.avatar_texture_keys[idx].as_deref(),
-        }),
-        visual_policy,
-    );
+    let players = std::array::from_fn(|idx| screen_bars::Player {
+        joined: state.session.joined[idx],
+        guest: state.session.guest[idx],
+        display_name: &state.profiles.display_names[idx],
+        avatar_texture_key: state.profiles.avatar_texture_keys[idx].as_deref(),
+    });
+    screen_bars::push(actors, labels.title.as_ref(), players, visual_policy);
     if let Some(chip) = requests::chip(state) {
-        crate::screens::components::select_music::request_chip::push(
+        screen_bars::push_request_chip(
             actors,
-            &chip,
+            players,
+            chip,
             color::simply_love_rgba(state.active_color_index),
             asset_manager,
         );
@@ -21700,18 +21689,16 @@ mod tests {
             .collect();
         crate::views::SelectMusicRequestlineView {
             enabled: true,
+            side: profile_data::PlayerSide::P1,
+            visual: deadsync_config::requestline::RequestlineVisual::Notes,
             status,
-            generation,
             queue: Some(Arc::new(deadsync_online::requestline::QueueSnapshot {
                 generation,
                 entries,
             })),
-            side: deadsync_config::requestline::RequestlineSide::P1,
-            icon: NOTE,
+            new_requests: false,
         }
     }
-
-    const NOTE: &str = "\u{1F3B5}";
 
     fn linked(open: bool) -> deadsync_online::requestline::Status {
         deadsync_online::requestline::Status::Linked {
@@ -21865,7 +21852,7 @@ mod tests {
     }
 
     fn menu_actions(state: &super::State) -> Vec<super::select_music_menu::Action> {
-        super::requests::highlighted_items(state)
+        super::requests::highlighted_item(state)
             .into_iter()
             .map(|item| item.action)
             .collect()
@@ -21946,61 +21933,151 @@ mod tests {
     }
 
     #[test]
-    fn requestline_view_is_stale_only_when_something_changed() {
-        let mut state = requests_state();
-        let status = linked(true);
-        use deadsync_config::requestline::RequestlineSide::{P1, P2};
-        assert!(super::requestline_view_stale(&state, true, &status, 4, P1, NOTE));
-        super::requests::apply_view(&mut state, requests_view(status.clone(), &[], 4));
-        assert!(!super::requestline_view_stale(&state, true, &status, 4, P1, NOTE));
-        assert!(super::requestline_view_stale(&state, true, &status, 5, P1, NOTE));
-        assert!(super::requestline_view_stale(&state, false, &status, 4, P1, NOTE));
-        assert!(super::requestline_view_stale(&state, true, &linked(false), 4, P1, NOTE));
-        assert!(super::requestline_view_stale(&state, true, &status, 4, P2, NOTE));
-        assert!(super::requestline_view_stale(&state, true, &status, 4, P1, "\u{1F514}"));
-    }
-
-    #[test]
-    fn the_request_chip_shows_by_the_requests_profile_and_marks_new_requests() {
+    fn the_request_chip_shows_while_requests_are_open_and_marks_new_requests() {
         let mut state = requests_state();
         let (r1, r2) = (("r1", "Pack A/Song A1", "Alpha"), ("r2", "Pack B/Song B1", "Gamma"));
-        state.session.joined = [true, false];
-        state.session.guest = [false, false];
         state.session_elapsed = 10.0;
 
-        super::requests::apply_view(&mut state, requests_view(deadsync_online::requestline::Status::Unreachable, &[r1], 1));
+        let unreachable = deadsync_online::requestline::Status::Unreachable;
+        super::requests::apply_view(&mut state, requests_view(unreachable, &[r1], 1));
         assert!(super::requests::chip(&state).is_none(), "not linked");
 
         super::requests::apply_view(&mut state, requests_view(linked(true), &[r1], 1));
         let chip = super::requests::chip(&state).unwrap();
         assert_eq!(chip.count, 1);
-        assert_eq!(chip.since_new, Some(0.0), "the first queue counts as new");
+        assert_eq!(chip.since_new, None, "a queue already waiting is not new");
 
-        // A request played or cancelled: no new morph.
-        state.session_elapsed = 40.0;
+        // A request played or cancelled: no morph.
         super::requests::apply_view(&mut state, requests_view(linked(true), &[], 2));
         let chip = super::requests::chip(&state).unwrap();
         assert_eq!(chip.count, 0);
-        assert_eq!(chip.since_new, Some(30.0));
+        assert_eq!(chip.since_new, None);
 
         // Requests closed: no chip at all.
         super::requests::apply_view(&mut state, requests_view(linked(false), &[], 2));
         assert!(super::requests::chip(&state).is_none());
 
-        // A new one: the morph starts again.
-        super::requests::apply_view(&mut state, requests_view(linked(true), &[r2], 3));
+        // A new one: the morph starts.
+        let mut fresh = requests_view(linked(true), &[r2], 3);
+        fresh.new_requests = true;
+        super::requests::apply_view(&mut state, fresh);
         assert_eq!(super::requests::chip(&state).unwrap().since_new, Some(0.0));
+        state.session_elapsed = 12.0;
 
-        // Only by the requests profile's side, and only while it is joined.
+        // The same view again, as on a config change, keeps the morph's clock.
+        super::requests::apply_view(&mut state, requests_view(linked(true), &[r2], 3));
+        assert_eq!(super::requests::chip(&state).unwrap().since_new, Some(2.0));
+
         let mut on_p2 = requests_view(linked(true), &[r2], 3);
-        on_p2.side = deadsync_config::requestline::RequestlineSide::P2;
+        on_p2.side = profile_data::PlayerSide::P2;
         super::requests::apply_view(&mut state, on_p2);
-        assert!(super::requests::chip(&state).is_none());
-        state.session.joined = [true, true];
-        assert_eq!(
-            super::requests::chip(&state).unwrap().side,
-            crate::screens::components::select_music::request_chip::Side::P2
+        assert_eq!(super::requests::chip(&state).unwrap().side, profile_data::PlayerSide::P2);
+    }
+
+    #[test]
+    fn a_rebuilt_screen_keeps_the_requests_without_replaying_the_morph() {
+        let mut state = requests_state();
+        let r1 = ("r1", "Pack A/Song A1", "Alpha");
+        state.session_elapsed = 30.0;
+        let mut fresh = requests_view(linked(true), &[r1], 1);
+        fresh.new_requests = true;
+        super::requests::apply_view(&mut state, fresh);
+        assert!(super::requests::play_next(&mut state));
+
+        // A library reload builds a new screen from the old one.
+        let mut rebuilt = requests_state();
+        rebuilt.session_elapsed = 40.0;
+        super::requests::carry_over(&mut state, &mut rebuilt);
+        assert_eq!(wheel_titles(&rebuilt.requests.entries), ["[Requests 1]", "Alpha"]);
+        assert_eq!(super::requests::chip(&rebuilt).unwrap().since_new, Some(10.0));
+
+        // Entering Select Music again: the shell sends the queue it already
+        // sent, with nothing new in it.
+        let mut entered = requests_state();
+        entered.session_elapsed = 50.0;
+        super::requests::apply_view(&mut entered, requests_view(linked(true), &[r1], 1));
+        assert_eq!(super::requests::chip(&entered).unwrap().since_new, None);
+    }
+
+    #[test]
+    fn two_requests_for_one_song_stay_apart() {
+        use super::select_music_menu::Action;
+        let mut state = requests_state();
+        let (r1, r2, r3) = (
+            ("r1", "Pack A/Song A1", "Alpha"),
+            ("r2", "Pack B/Song B1", "Gamma"),
+            ("r3", "Pack A/Song A1", "Alpha"),
         );
+        super::requests::apply_view(&mut state, requests_view(linked(true), &[r1, r2, r3], 1));
+        assert!(super::requests::play_next(&mut state));
+        assert_eq!(
+            wheel_titles(&state.entries),
+            ["[Requests 3]", "Alpha", "Gamma", "Alpha"]
+        );
+
+        // The second copy, not the first.
+        state.selected_index = 3;
+        assert_eq!(menu_actions(&state), [Action::CancelRequest]);
+        assert_eq!(super::requests::cancel_highlighted(&mut state).as_deref(), Some("r3"));
+        super::requests::apply_view(&mut state, requests_view(linked(true), &[r1, r2], 2));
+        assert_eq!(selected_title(&state).as_deref(), Some("Gamma"));
+
+        // A request ahead of a copy is played: the wheel stays on that copy.
+        super::requests::apply_view(&mut state, requests_view(linked(true), &[r1, r2, r3], 3));
+        state.selected_index = 3;
+        super::requests::apply_view(&mut state, requests_view(linked(true), &[r2, r3], 4));
+        assert_eq!(wheel_titles(&state.entries), ["[Requests 2]", "Gamma", "Alpha"]);
+        assert_eq!(state.selected_index, 2);
+        assert_eq!(super::requests::cancel_highlighted(&mut state).as_deref(), Some("r3"));
+    }
+
+    #[test]
+    fn requests_view_keeps_the_wheel_when_the_playable_songs_are_unchanged() {
+        let mut state = requests_state();
+        let (r1, r2) = (("r1", "Pack Z/Missing", "Missing"), ("r2", "Pack A/Song A2", "Beta"));
+        super::requests::apply_view(&mut state, requests_view(linked(true), &[r1, r2], 1));
+        assert!(super::requests::play_next(&mut state));
+        let entries = Arc::clone(&state.all_entries);
+
+        // Only a request this library can't play left.
+        super::requests::apply_view(&mut state, requests_view(linked(true), &[r2], 2));
+        assert!(Arc::ptr_eq(&entries, &state.all_entries), "the wheel was not rebuilt");
+        assert_eq!(
+            super::requests::cancel_highlighted(&mut state).as_deref(),
+            Some("r2"),
+            "the queue position followed"
+        );
+    }
+
+    #[test]
+    fn play_next_picks_the_chart_for_the_requests_profile_side() {
+        let mut state = requests_state();
+        let mut song = (*super::test_folder_stats_song(7)).clone();
+        song.simfile_path = PathBuf::from("/songs/Pack C/Charted/song.ssc");
+        let song = Arc::new(song);
+        let mut group = state.group_entries.to_vec();
+        group.push(header("Pack C", 2, 1, Some("Pack C")));
+        group.push(super::MusicWheelEntry::Song(Arc::clone(&song)));
+        state.group_entries = group.into();
+        state.all_entries = Arc::clone(&state.group_entries);
+        state.session.play_style = profile_data::PlayStyle::Versus;
+        state.session.player_side = profile_data::PlayerSide::P1;
+        state.selected_steps_index = 1;
+        state.p2_selected_steps_index = 1;
+
+        let mut view = requests_view(linked(true), &[("r1", "Pack C/Charted", "Charted")], 1);
+        view.side = profile_data::PlayerSide::P2;
+        let queue = view.queue.as_mut().map(Arc::make_mut).unwrap();
+        queue.entries[0].chart = Some(deadsync_online::requestline::RequestedChart {
+            hash: "test-0007-3".to_owned(),
+            difficulty: Some("hard".to_owned()),
+            meter: Some(9),
+        });
+        super::requests::apply_view(&mut state, view);
+        assert!(super::requests::play_next(&mut state));
+        assert_eq!(state.p2_selected_steps_index, 3, "the requests profile's side");
+        assert_eq!(state.p2_preferred_difficulty_index, 3);
+        assert_eq!(state.selected_steps_index, 1, "the other player keeps theirs");
     }
 
     #[test]

@@ -33,6 +33,60 @@ pub(super) struct SelectMusicFramePolicy {
     enable_arrowcloud: bool,
     auto_populate_gs_scores: bool,
     auto_download_unlocks: bool,
+    requestline: RequestlinePolicy,
+}
+
+/// The Requestline settings Select Music shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestlinePolicy {
+    /// Requestline and ArrowCloud are both turned on.
+    enabled: bool,
+    side: profile_data::PlayerSide,
+    visual: config::requestline::RequestlineVisual,
+}
+
+impl RequestlinePolicy {
+    const fn from_config(config: &config::app_config::Config) -> Self {
+        Self {
+            enabled: config.enable_arrowcloud && config.requestline.enabled,
+            side: match config.requestline.side {
+                config::requestline::RequestlineSide::P1 => profile_data::PlayerSide::P1,
+                config::requestline::RequestlineSide::P2 => profile_data::PlayerSide::P2,
+            },
+            visual: config.requestline.visual,
+        }
+    }
+}
+
+/// Game-thread-only dirty key for the Requestline view retained by Select
+/// Music. One entry for the app's lifetime; it outlives Select Music so a
+/// rebuilt screen is not told again about requests it has already seen.
+/// A stable frame reads one atomic generation and the connection status; a
+/// miss takes one queue snapshot (an `Arc` clone) and compares request ids
+/// with the last queue sent.
+#[derive(Debug, Default)]
+pub(super) struct RequestlineRuntimeKey {
+    queue_generation: u64,
+    status: deadsync_online::requestline::Status,
+    /// The last queue sent. Kept when the queue is dropped (not linked), so
+    /// a reconnect only counts requests that came in meanwhile as new.
+    seen: Option<Arc<deadsync_online::requestline::QueueSnapshot>>,
+}
+
+/// Whether `queue` holds a request that `seen` does not. Nothing is new
+/// without a queue seen before it: the queue found on connecting was already
+/// waiting.
+fn has_new_requests(
+    seen: Option<&deadsync_online::requestline::QueueSnapshot>,
+    queue: Option<&deadsync_online::requestline::QueueSnapshot>,
+) -> bool {
+    let (Some(seen), Some(queue)) = (seen, queue) else {
+        return false;
+    };
+    queue
+        .entries
+        .iter()
+        .any(|entry| !seen.entries.iter().any(|old| old.id == entry.id))
 }
 
 #[derive(Debug)]
@@ -212,6 +266,7 @@ impl SelectMusicFramePolicy {
             enable_arrowcloud: config.enable_arrowcloud,
             auto_populate_gs_scores: config.auto_populate_gs_scores,
             auto_download_unlocks: config.auto_download_unlocks,
+            requestline: RequestlinePolicy::from_config(config),
         }
     }
 
@@ -355,6 +410,51 @@ impl App {
         })
     }
 
+    /// Requestline's view for Select Music when it changed, and on screen
+    /// entry or a config change. While Requestline is off nothing is read
+    /// from it.
+    fn select_music_requestline_view(
+        &mut self,
+        policy: RequestlinePolicy,
+    ) -> Option<SelectMusicRequestlineView> {
+        let resend = self.select_music_settings_rebuild;
+        if !policy.enabled {
+            return resend.then_some(SelectMusicRequestlineView {
+                enabled: false,
+                side: policy.side,
+                visual: policy.visual,
+                status: deadsync_online::requestline::Status::Off,
+                queue: None,
+                new_requests: false,
+            });
+        }
+        let key = &mut self.select_music_requestline_key;
+        let queue_generation = deadsync_online::requestline::queue_generation();
+        let status = deadsync_online::requestline::status();
+        let queue_changed = key.queue_generation != queue_generation;
+        if !resend && !queue_changed && key.status == status {
+            return None;
+        }
+        // The snapshot may be newer than `queue_generation`; the next frame
+        // sees the counter moved and sends it again.
+        let queue = deadsync_online::requestline::queue_snapshot();
+        let new_requests =
+            queue_changed && has_new_requests(key.seen.as_deref(), queue.as_deref());
+        key.queue_generation = queue_generation;
+        key.status.clone_from(&status);
+        if queue.is_some() {
+            key.seen.clone_from(&queue);
+        }
+        Some(SelectMusicRequestlineView {
+            enabled: true,
+            side: policy.side,
+            visual: policy.visual,
+            status,
+            queue,
+            new_requests,
+        })
+    }
+
     pub(super) fn sync_select_music_runtime_view(&mut self, mut policy: SelectMusicFramePolicy) {
         if self.state.screens.current_screen != CurrentScreen::SelectMusic {
             return;
@@ -392,34 +492,7 @@ impl App {
             self.select_music_downloads_visible = false;
             None
         };
-        let requestline = {
-            let config = config::runtime::get();
-            let enabled = config.enable_arrowcloud && config.requestline.enabled;
-            let status = deadsync_online::requestline::status();
-            let generation = deadsync_online::requestline::queue_generation();
-            let side = config.requestline.side;
-            let icon = deadsync_theme_simply_love::screens::components::shared::requestline_style::chip_icon(
-                config.requestline.visual,
-            );
-            select_music::requestline_view_stale(
-                &self.state.screens.select_music_state,
-                enabled,
-                &status,
-                generation,
-                side,
-                icon,
-            )
-            .then(|| SelectMusicRequestlineView {
-                enabled,
-                status,
-                generation,
-                // The snapshot may be newer than `generation`; the next frame
-                // sees the counter moved and sends it again.
-                queue: deadsync_online::requestline::queue_snapshot(),
-                side,
-                icon,
-            })
-        };
+        let requestline = self.select_music_requestline_view(policy.requestline);
         let shop_visible =
             select_music::srpg_shop_overlay_visible(&self.state.screens.select_music_state);
         let srpg_shop = if shop_visible {
@@ -783,5 +856,50 @@ mod tests {
         assert!(policy.pane_filter.groovestats_ex);
         assert!(!policy.pane_filter.arrowcloud_regular);
         assert!(policy.pane_filter.groovestats_events);
+    }
+
+    fn queue(ids: &[&str]) -> deadsync_online::requestline::QueueSnapshot {
+        deadsync_online::requestline::QueueSnapshot {
+            generation: 1,
+            entries: ids
+                .iter()
+                .map(|id| deadsync_online::requestline::QueueEntry {
+                    id: (*id).to_owned(),
+                    song_id: "Pack/Song".to_owned(),
+                    title: String::new(),
+                    name: String::new(),
+                    chart: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn only_requests_missing_from_the_last_queue_are_new() {
+        let (one, two) = (queue(&["r1"]), queue(&["r1", "r2"]));
+        assert!(!has_new_requests(None, Some(&two)), "the queue found on connecting");
+        assert!(has_new_requests(Some(&one), Some(&two)));
+        assert!(!has_new_requests(Some(&two), Some(&one)), "one played or cancelled");
+        assert!(!has_new_requests(Some(&two), Some(&two)), "the same queue again");
+        assert!(!has_new_requests(Some(&two), None));
+        assert!(has_new_requests(Some(&queue(&["r1"])), Some(&queue(&["r2"]))));
+    }
+
+    #[test]
+    fn requestline_policy_needs_arrowcloud_and_maps_the_side() {
+        let mut config = config::app_config::Config {
+            enable_arrowcloud: false,
+            requestline: config::requestline::RequestlineOptions {
+                enabled: true,
+                side: config::requestline::RequestlineSide::P2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!RequestlinePolicy::from_config(&config).enabled);
+        config.enable_arrowcloud = true;
+        let policy = RequestlinePolicy::from_config(&config);
+        assert!(policy.enabled);
+        assert_eq!(policy.side, profile_data::PlayerSide::P2);
     }
 }

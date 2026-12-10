@@ -128,6 +128,14 @@ pub(super) fn localized_label(label: &TextContent) -> TextContent {
         "Styles..." => "CategoryStyles",
         "Playlists..." => "CategoryPlaylists",
         "Requestline..." => "CategoryRequestline",
+        "Requestline" => "RequestlineStatus",
+        "Requests Status: Open" => "RequestsStatusOpen",
+        "Requests Status: Closed" => "RequestsStatusClosed",
+        "Turn Requests Off" => "TurnRequestsOff",
+        "Turn Requests On" => "TurnRequestsOn",
+        "Queue is empty" => "QueueIsEmpty",
+        "None of these are in your library" => "NoneInLibrary",
+        "Cancel Request" => "CancelRequest",
         "Sort By" => "SortBy",
         "Series" => "Series",
         "Group" => "Group",
@@ -389,6 +397,16 @@ pub const ITEM_SET_SUMMARY: Item = Item {
     top_label: TextContent::Static("Relive Your Memories"),
     bottom_label: TextContent::Static("Set Summary"),
     action: Action::ShowSetSummary,
+};
+pub const ITEM_CLOSE_REQUESTS: Item = Item {
+    top_label: TextContent::Static("Requests Status: Open"),
+    bottom_label: TextContent::Static("Turn Requests Off"),
+    action: Action::ToggleRequests,
+};
+pub const ITEM_OPEN_REQUESTS: Item = Item {
+    top_label: TextContent::Static("Requests Status: Closed"),
+    bottom_label: TextContent::Static("Turn Requests On"),
+    action: Action::ToggleRequests,
 };
 
 pub fn playlist_item(

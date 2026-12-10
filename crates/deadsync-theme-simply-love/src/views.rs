@@ -880,21 +880,22 @@ pub struct SelectMusicSettingsView {
     pub sync_confidence_percent: u8,
 }
 
-/// Requestline as Select Music shows it.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Requestline as Select Music shows it. Sent on screen entry, on a config
+/// change, and when the connection or the queue changes.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SelectMusicRequestlineView {
     /// Requestline and ArrowCloud are both turned on.
     pub enabled: bool,
-    pub status: deadsync_online::requestline::Status,
-    /// `queue_generation()` when this view was taken; moves with every queue
-    /// change, including the queue being forgotten.
-    pub generation: u64,
-    pub queue: Option<Arc<deadsync_online::requestline::QueueSnapshot>>,
-    /// The side whose profile runs requestline; the footer's pending-requests
+    /// The side whose profile runs Requestline; the footer's pending-requests
     /// chip sits by its name.
-    pub side: deadsync_config::requestline::RequestlineSide,
-    /// The new-request popup's icon, or a note while the popup is off.
-    pub icon: &'static str,
+    pub side: PlayerSide,
+    /// The new-request popup choice; the chip shows the same icon.
+    pub visual: deadsync_config::requestline::RequestlineVisual,
+    pub status: deadsync_online::requestline::Status,
+    pub queue: Option<Arc<deadsync_online::requestline::QueueSnapshot>>,
+    /// Requests arrived since the last queue sent to Select Music. A
+    /// rebuilt screen gets the same queue again with this unset.
+    pub new_requests: bool,
 }
 
 /// Shell-prepared runtime data consumed by Simply Love's Select Music screen.

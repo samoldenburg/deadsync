@@ -1871,6 +1871,8 @@ pub struct App {
     select_music_downloads_visible: bool,
     select_music_shop_generation: u64,
     select_music_shop_visible: bool,
+    /// Dirty key for Select Music's Requestline view; see its type.
+    select_music_requestline_key: select_music_views::RequestlineRuntimeKey,
     /// Select Music's app-session lobby cursor. The shared cursor contract
     /// documents its ownership, capacity, miss behavior, and instrumentation.
     select_music_lobby: lobby_views::RuntimeCursor,
@@ -5811,6 +5813,7 @@ impl App {
             select_music_downloads_visible: false,
             select_music_shop_generation: 0,
             select_music_shop_visible: false,
+            select_music_requestline_key: select_music_views::RequestlineRuntimeKey::default(),
             select_music_lobby: lobby_views::RuntimeCursor::default(),
             selection_profile_generation: 0,
             selection_profile_policy: None,

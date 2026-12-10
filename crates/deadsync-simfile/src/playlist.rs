@@ -248,9 +248,13 @@ fn visit_playlist_section(
 
 /// The song one `Pack/SongDir` line names, or `None`. Unlike playlist text,
 /// `---` and `/*` mean nothing here: the line is only ever a song.
-pub fn find_song(lookup: &PlaylistSongLookup, song_path: &str) -> Option<Arc<SongData>> {
-    let mut normalized = String::new();
-    find_playlist_song(lookup, song_path.trim(), &mut normalized)
+/// `normalized` is scratch space, reused across calls.
+pub fn find_song(
+    lookup: &PlaylistSongLookup,
+    song_path: &str,
+    normalized: &mut String,
+) -> Option<Arc<SongData>> {
+    find_playlist_song(lookup, song_path, normalized)
 }
 
 fn find_playlist_song(
@@ -479,14 +483,18 @@ mod tests {
             },
         ]);
 
-        assert_eq!(find_song(&lookup, "pack/song").map(|s| s.title.clone()).as_deref(), Some("Song"));
+        let mut normalized = String::new();
+        let mut title = |path: &str| {
+            find_song(&lookup, path, &mut normalized).map(|song| song.title.clone())
+        };
+        assert_eq!(title("pack/song").as_deref(), Some("Song"));
         assert_eq!(
-            find_song(&lookup, "---Odd/Tune").map(|s| s.title.clone()).as_deref(),
+            title("---Odd/Tune").as_deref(),
             Some("Tune"),
             "a pack starting with --- is still a pack"
         );
-        assert!(find_song(&lookup, "Pack/*").is_none(), "no wildcards");
-        assert!(find_song(&lookup, "Pack/Missing").is_none());
-        assert!(find_song(&lookup, "").is_none());
+        assert!(title("Pack/*").is_none(), "no wildcards");
+        assert!(title("Pack/Missing").is_none());
+        assert!(title("").is_none());
     }
 }
