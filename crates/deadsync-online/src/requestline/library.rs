@@ -1,61 +1,22 @@
-//! The song library the game uploads: Requestline library format 1.
-//!
-//! Built from the song cache, sorted by id, and hashed over the exact JSON
-//! that gets uploaded, so any change the server would see triggers a sync.
-
-use serde::Serialize;
+//! The song library the game uploads, built from the song cache, sorted by id,
+//! and hashed over the exact JSON that gets uploaded, so any change the
+//! server would see triggers a sync.
+use super::library_wire::{Library, LibraryChart, LibrarySong};
+use crate::lobby_selection::song_path;
+use deadlib_compress::zlib::Compression;
+use deadlib_serialize::json;
 use std::collections::HashSet;
-use std::path::Path;
 
 const MAX_ID_CHARS: usize = 512;
 const MAX_TEXT_CHARS: usize = 256;
 const MAX_CREDIT_CHARS: usize = 128;
 const MAX_CHARTS: usize = 50;
 
-#[derive(Debug, Serialize, PartialEq)]
-pub(super) struct Library {
-    format: u32,
-    pub(super) songs: Vec<LibrarySong>,
-}
-
-#[derive(Debug, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct LibrarySong {
-    pub(super) id: String,
-    pack: String,
-    title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    subtitle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    artist: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title_translit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    subtitle_translit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    artist_translit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bpm: Option<[f64; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    seconds: Option<f64>,
-    charts: Vec<LibraryChart>,
-}
-
-#[derive(Debug, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-struct LibraryChart {
-    hash: String,
-    steps_type: String,
-    difficulty: String,
-    meter: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    credit: Option<String>,
-}
-
-/// What the library needs from one cached song. Borrowed, so tests can build
-/// songs without the song cache's full `SongData`.
+/// What the library needs from one cached song, so tests can build songs
+/// without the song cache's full `SongData`.
 pub(super) struct SourceSong<'a> {
-    pub simfile_path: &'a Path,
+    /// `Pack/SongDir`, the id requests and song reports use.
+    pub id: String,
     pub pack: &'a str,
     pub title: &'a str,
     pub subtitle: &'a str,
@@ -75,16 +36,6 @@ pub(super) struct SourceChart<'a> {
     pub difficulty: &'a str,
     pub meter: u32,
     pub credit: &'a str,
-}
-
-/// `Pack/Song` from a simfile path: the song folder and the folder above it.
-#[must_use]
-pub fn song_id(simfile_path: &Path) -> Option<String> {
-    let song_dir = simfile_path.parent()?;
-    let pack_dir = song_dir.parent()?;
-    let song = song_dir.file_name()?.to_string_lossy();
-    let pack = pack_dir.file_name()?.to_string_lossy();
-    Some(format!("{pack}/{song}"))
 }
 
 fn truncate(value: &str, max_chars: usize) -> String {
@@ -107,7 +58,7 @@ fn is_chart_hash(hash: &str) -> bool {
     (8..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn build_song(source: &SourceSong<'_>, id: String) -> Option<LibrarySong> {
+fn build_song(source: &SourceSong<'_>) -> Option<LibrarySong> {
     let pack = source.pack.trim();
     if pack.is_empty() {
         return None;
@@ -131,7 +82,10 @@ fn build_song(source: &SourceSong<'_>, id: String) -> Option<LibrarySong> {
     // A blank #TITLE falls back to the song folder name.
     let title = match optional(source.title, MAX_TEXT_CHARS) {
         Some(title) => title,
-        None => truncate(id.rsplit('/').next().unwrap_or_default(), MAX_TEXT_CHARS),
+        None => truncate(
+            source.id.rsplit('/').next().unwrap_or_default(),
+            MAX_TEXT_CHARS,
+        ),
     };
     let bpm = (source.min_bpm.is_finite() && source.max_bpm.is_finite())
         .then_some([source.min_bpm, source.max_bpm]);
@@ -147,31 +101,28 @@ fn build_song(source: &SourceSong<'_>, id: String) -> Option<LibrarySong> {
         bpm,
         seconds,
         charts,
-        id,
+        id: source.id.clone(),
     })
 }
 
-/// Builds format 1 from songs in library order. Songs without an id, a pack or
+/// Builds format 1 from songs in library order. Songs without a pack or
 /// a valid chart are left out; of duplicate ids the first wins (like the wheel).
 pub(super) fn build_library<'a>(sources: impl IntoIterator<Item = SourceSong<'a>>) -> Library {
     let mut seen = HashSet::new();
     let mut songs = Vec::new();
     for source in sources {
-        let Some(id) = song_id(source.simfile_path) else {
-            continue;
-        };
-        if id.chars().count() > MAX_ID_CHARS || seen.contains(&id) {
+        if source.id.chars().count() > MAX_ID_CHARS || seen.contains(&source.id) {
             continue;
         }
         // Mark the id as taken only once a song made it in, so an invalid
         // first copy doesn't hide a valid second one.
-        if let Some(song) = build_song(&source, id.clone()) {
-            seen.insert(id);
+        if let Some(song) = build_song(&source) {
+            seen.insert(song.id.clone());
             songs.push(song);
         }
     }
     songs.sort_by(|a, b| a.id.cmp(&b.id));
-    Library { format: 1, songs }
+    Library { songs }
 }
 
 /// The library built from DeadSync's song cache.
@@ -179,67 +130,64 @@ pub(super) fn collect_library() -> Library {
     // Clone the pack list (songs are `Arc`s) so the cache lock is held briefly.
     let packs = deadsync_simfile::runtime_cache::get_song_cache().clone();
     build_library(packs.iter().flat_map(|pack| {
-        pack.songs.iter().map(move |song| SourceSong {
-            simfile_path: &song.simfile_path,
-            pack: &pack.group_name,
-            title: &song.title,
-            subtitle: &song.subtitle,
-            artist: &song.artist,
-            translit_title: &song.translit_title,
-            translit_subtitle: &song.translit_subtitle,
-            translit_artist: &song.translit_artist,
-            min_bpm: song.min_bpm,
-            max_bpm: song.max_bpm,
-            seconds: f64::from(song.total_length_seconds),
-            charts: song
-                .charts
-                .iter()
-                .map(|chart| SourceChart {
-                    hash: &chart.short_hash,
-                    steps_type: &chart.chart_type,
-                    difficulty: &chart.difficulty,
-                    meter: chart.meter,
-                    credit: &chart.step_artist,
-                })
-                .collect(),
+        pack.songs.iter().filter_map(move |song| {
+            Some(SourceSong {
+                id: song_path(song)?,
+                pack: &pack.group_name,
+                title: &song.title,
+                subtitle: &song.subtitle,
+                artist: &song.artist,
+                translit_title: &song.translit_title,
+                translit_subtitle: &song.translit_subtitle,
+                translit_artist: &song.translit_artist,
+                min_bpm: song.min_bpm,
+                max_bpm: song.max_bpm,
+                seconds: f64::from(song.total_length_seconds),
+                charts: song
+                    .charts
+                    .iter()
+                    .map(|chart| SourceChart {
+                        hash: &chart.short_hash,
+                        steps_type: &chart.chart_type,
+                        difficulty: &chart.difficulty,
+                        meter: chart.meter,
+                        credit: &chart.step_artist,
+                    })
+                    .collect(),
+            })
         })
     }))
 }
 
 /// The JSON that gets uploaded (and hashed).
 pub(super) fn library_json(library: &Library) -> Vec<u8> {
-    serde_json::to_vec(library).unwrap_or_default()
+    json::to_vec(library)
 }
 
 /// `sha256:<64 hex>` of the upload JSON.
 pub(super) fn library_hash(json: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
+    const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(7 + 64);
     out.push_str("sha256:");
-    for byte in Sha256::digest(json) {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
+    for byte in deadlib_hash::sha256(json) {
+        out.push(char::from(LOWER_HEX[usize::from(byte >> 4)]));
+        out.push(char::from(LOWER_HEX[usize::from(byte & 0x0f)]));
     }
     out
 }
 
 /// Gzipped upload body.
-pub(super) fn gzip(json: &[u8]) -> std::io::Result<Vec<u8>> {
-    use flate2::{Compression, write::GzEncoder};
-    use std::io::Write;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(json)?;
-    encoder.finish()
+pub(super) fn gzip(json: &[u8]) -> Result<Vec<u8>, deadlib_compress::Error> {
+    deadlib_compress::gzip::compress(json, Compression::Fast)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
 
     struct Owned {
-        path: PathBuf,
+        id: String,
         pack: String,
         title: String,
         subtitle: String,
@@ -252,7 +200,7 @@ mod tests {
 
     fn owned(pack: &str, folder: &str) -> Owned {
         Owned {
-            path: Path::new("Songs").join(pack).join(folder).join("x.ssc"),
+            id: format!("{pack}/{folder}"),
             pack: pack.into(),
             title: folder.into(),
             subtitle: String::new(),
@@ -272,7 +220,7 @@ mod tests {
 
     fn source(o: &Owned) -> SourceSong<'_> {
         SourceSong {
-            simfile_path: &o.path,
+            id: o.id.clone(),
             pack: &o.pack,
             title: &o.title,
             subtitle: &o.subtitle,
@@ -303,16 +251,6 @@ mod tests {
 
     fn as_value(library: &Library) -> serde_json::Value {
         serde_json::from_slice(&library_json(library)).unwrap()
-    }
-
-    #[test]
-    fn song_id_is_pack_and_song_folder() {
-        let path = Path::new("Songs")
-            .join("ITL Online 2026")
-            .join("Stay")
-            .join("Stay.ssc");
-        assert_eq!(song_id(&path).as_deref(), Some("ITL Online 2026/Stay"));
-        assert_eq!(song_id(Path::new("Stay.ssc")), None);
     }
 
     #[test]
@@ -445,13 +383,85 @@ mod tests {
     }
 
     #[test]
+    fn json_bytes_match_the_serde_json_spelling() {
+        // The server keeps the hash of the last upload, so the spelling must
+        // stay serde_json's: shortest round-trip floats, minimal escapes.
+        fn spell(value: serde_json::Value) -> String {
+            serde_json::to_string(&value).unwrap()
+        }
+        let mut song = owned("Pack \"Q\"", "Ünïcödé \\ / \u{1}\t");
+        song.artist = "日本語 \u{7f}\u{2028}".into();
+        song.translit[2] = "Nihongo".into();
+        song.charts[0].4 = "Step </artist>".into();
+        song.bpm = [0.1, 1e21];
+        let mut songs = vec![song];
+        for seconds in [0.0, 1.5, 123.456, 1e-7, 5e-324, 1.7976931348623157e308] {
+            let mut song = owned("P", &format!("{seconds:e}"));
+            song.seconds = seconds;
+            song.bpm = [f64::from(seconds as f32), seconds];
+            songs.push(song);
+        }
+        let library = build(&songs);
+        let songs: Vec<String> = library
+            .songs
+            .iter()
+            .map(|song| {
+                let mut out = format!(
+                    r#"{{"id":{},"pack":{},"title":{}"#,
+                    spell(json!(&song.id)),
+                    spell(json!(&song.pack)),
+                    spell(json!(&song.title))
+                );
+                for (key, value) in [
+                    ("subtitle", &song.subtitle),
+                    ("artist", &song.artist),
+                    ("titleTranslit", &song.title_translit),
+                    ("subtitleTranslit", &song.subtitle_translit),
+                    ("artistTranslit", &song.artist_translit),
+                ] {
+                    if let Some(value) = value {
+                        out.push_str(&format!(r#","{key}":{}"#, spell(json!(value))));
+                    }
+                }
+                if let Some(bpm) = &song.bpm {
+                    out.push_str(&format!(r#","bpm":{}"#, spell(json!(bpm))));
+                }
+                if let Some(seconds) = &song.seconds {
+                    out.push_str(&format!(r#","seconds":{}"#, spell(json!(seconds))));
+                }
+                let charts: Vec<String> = song
+                    .charts
+                    .iter()
+                    .map(|chart| {
+                        let credit = chart
+                            .credit
+                            .as_ref()
+                            .map(|credit| format!(r#","credit":{}"#, spell(json!(credit))))
+                            .unwrap_or_default();
+                        format!(
+                            r#"{{"hash":{},"stepsType":{},"difficulty":{},"meter":{}{credit}}}"#,
+                            spell(json!(&chart.hash)),
+                            spell(json!(&chart.steps_type)),
+                            spell(json!(&chart.difficulty)),
+                            chart.meter
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!(r#","charts":[{}]}}"#, charts.join(",")));
+                out
+            })
+            .collect();
+        let expected = format!(r#"{{"format":1,"songs":[{}]}}"#, songs.join(","));
+        assert_eq!(String::from_utf8(library_json(&library)).unwrap(), expected);
+    }
+
+    #[test]
     fn gzip_round_trips() {
-        use std::io::Read;
         let json = library_json(&build(&[owned("P", "A")]));
-        let mut out = Vec::new();
-        flate2::read::GzDecoder::new(&gzip(&json).unwrap()[..])
-            .read_to_end(&mut out)
-            .unwrap();
-        assert_eq!(out, json);
+        let gz = gzip(&json).unwrap();
+        assert_eq!(
+            deadlib_compress::gzip::decompress_prefix(&gz, json.len()),
+            Ok((json, gz.len()))
+        );
     }
 }

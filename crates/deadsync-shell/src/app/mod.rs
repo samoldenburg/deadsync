@@ -1958,6 +1958,7 @@ pub struct App {
     apply_replaygain: crate::apply_replaygain::Service,
     heart_rate: crate::heart_rate::Runtime,
     twitch: crate::twitch::Runtime,
+    requestline: crate::requestline::Runtime,
     twitch_chat: Box<crate::mounted_theme::ChatPresentation>,
     twitch_chat_sides: Option<(CurrentScreen, [bool; MAX_PLAYERS])>,
     request_toast: Box<crate::mounted_theme::RequestToastPresentation>,
@@ -2582,7 +2583,7 @@ impl App {
         }
         options::sync_requestline_status(
             &mut self.state.screens.options_state,
-            deadsync_online::requestline::status(),
+            self.requestline.status().clone(),
         );
     }
 
@@ -3286,10 +3287,13 @@ impl App {
             );
         }
         if !finish.restart && !finish.lua_reload {
-            deadsync_online::requestline::on_song_started(
-                &song.simfile_path,
-                &gs.charts()[0].short_hash,
-            );
+            let side = crate::requestline::requests_side();
+            // The requests profile's chart; another player's in versus.
+            if let Some(player) =
+                (0..gs.num_players()).find(|&player| gs.runtime_player_side(player) == side)
+            {
+                self.requestline.song_started(song, &gs.charts()[player].short_hash);
+            }
         }
         let commands = vec![
             Command::SetPackBanner(gs.presentation.pack_banner_path().map(Path::to_path_buf)),
@@ -4892,6 +4896,7 @@ impl App {
         }
         let frame_policy = self.frame_policy;
         self.twitch.sync(self.frame_config.twitch);
+        self.requestline.poll();
         self.update_requestline_alerts(frame_policy.requestline, maintenance_started);
         if work_caps & frame_work::SMX_CONFIG != 0 {
             self.reconcile_smx_assignment(frame_policy.smx);
@@ -5855,6 +5860,7 @@ impl App {
             apply_replaygain: crate::apply_replaygain::Service::default(),
             heart_rate: crate::heart_rate::Runtime::default(),
             twitch: crate::twitch::Runtime::default(),
+            requestline: crate::requestline::Runtime::default(),
             twitch_chat,
             twitch_chat_sides: None,
             request_toast,
@@ -6418,7 +6424,9 @@ impl App {
                     Vec::new()
                 }
                 RuntimeRequest::Config(ConfigRequest::Online(request)) => {
-                    config_requests::execute_online(request);
+                    if config_requests::execute_online(request) {
+                        self.requestline.settings_changed();
+                    }
                     Vec::new()
                 }
                 RuntimeRequest::Config(ConfigRequest::Options(request)) => {
@@ -6765,10 +6773,10 @@ impl App {
                 RuntimeRequest::Online(OnlineRequest::Requestline(request)) => {
                     match request {
                         RequestlineRequest::SetOpen { open } => {
-                            deadsync_online::requestline::set_requests_open(open);
+                            self.requestline.set_requests_open(open);
                         }
                         RequestlineRequest::Remove { id } => {
-                            deadsync_online::requestline::remove_request(id);
+                            self.requestline.remove_request(id);
                         }
                     }
                     Vec::new()
@@ -10869,7 +10877,7 @@ impl App {
         if target == CurrentScreen::SelectMusic {
             self.state.clear_course_runtime();
             self.begin_play_session();
-            deadsync_online::requestline::sync_library_if_needed();
+            self.requestline.sync_library();
             let profile_session = profile::get_session_snapshot();
             if matches!(
                 profile_session.play_mode,
@@ -11450,8 +11458,8 @@ impl ApplicationHandler<UserEvent> for App {
             warn!("Failed to restore desktop on exit: {error}");
         }
         config::runtime::flush_pending_saves();
-        // Close the requestline socket cleanly so the page sees the game leave now.
-        deadsync_online::requestline::shutdown();
+        // The worker closes its socket so the page sees the game leave now.
+        self.requestline.shutdown();
         if let Some(backend) = &mut self.backend {
             self.dynamic_media
                 .destroy_assets(&mut self.asset_manager, backend);

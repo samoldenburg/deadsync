@@ -54,7 +54,7 @@ impl LibrarySongs {
                 .iter()
                 .flat_map(|pack| pack.songs.iter())
                 .filter_map(|song| {
-                    let id = deadsync_online::requestline::song_id(&song.simfile_path)?;
+                    let id = deadsync_online::lobby_selection::song_path(song)?;
                     Some((id, Arc::clone(song)))
                 })
                 .collect();
@@ -150,14 +150,14 @@ impl App {
         if !alerts.active {
             alerts.active = true;
             // Requests queued while alerts were off stay quiet.
-            drop(deadsync_online::requestline::take_new_requests());
+            drop(self.requestline.take_new_requests());
             return;
         }
         let in_song = matches!(
             self.state.screens.current_screen,
             CurrentScreen::Gameplay | CurrentScreen::Practice
         );
-        let fresh = deadsync_online::requestline::take_new_requests();
+        let fresh = self.requestline.take_new_requests();
         let now_due = alerts.arrive(fresh, &options, in_song, now);
         let held_due = alerts.release(&options, in_song);
         if (now_due || held_due)

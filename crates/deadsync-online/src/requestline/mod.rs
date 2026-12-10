@@ -1,53 +1,47 @@
-//! requestline: viewers request songs from the streamer's library on the web.
+//! Requestline: viewers request songs from the streamer's library on the web.
+//! The caller owns the background worker lifetime.
 //!
-//! The game's part, protocol 1 (see Wafles' "Requestline in DeadSync:
-//! implementation guide"):
+//! The worker speaks protocol 1:
 //!
 //! 1. `POST /v1/requestline/ticket` on ArrowCloud with the streamer's API key
-//!    gives a single-use, 60 second ticket and the websocket URL.
-//! 2. One websocket stays open while DeadSync runs with requestline on. The
-//!    page uses it to show the game as connected, and can close requests when
-//!    the game leaves and open them again when it comes back.
-//! 3. After `hello`, the library is uploaded (gzipped format 1, through a
-//!    presigned S3 PUT) only when its hash differs from the server's.
+//!    gives a single-use ticket and the websocket URL.
+//! 2. One websocket stays open while the worker runs. The page uses it to show
+//!    the game as connected, and closes requests when the game leaves.
+//! 3. After `hello`, the library is uploaded (gzipped, through a presigned
+//!    PUT) only when its hash differs from the server's.
 //! 4. Each song start is reported so its first request leaves the queue, and
 //!    each end (pass, fail or quit, not a restart) so the page shows it as
 //!    last played rather than playing now.
-//!
-//! Everything runs on the `requestline` thread; the game loop only sends it
-//! commands. Set `DEADSYNC_REQUESTLINE_URL` (for example
-//! `http://127.0.0.1:8787`) to point the ticket call at another API base.
-
 mod connection;
 mod library;
-mod protocol;
+mod library_wire;
+mod protocol_wire;
 
-use connection::{
-    Command, Env, Handle, LocalLibrary, QueueAction, Target, TargetError, Timing, Uploader,
-};
-use deadsync_config::requestline::RequestlineSide;
 use crate::network;
-use deadsync_profile::{PlayerSide, compat as profile};
+use crate::smo_search::percent_encode;
+use connection::{Env, LocalLibrary, Target, TargetError, Timing, Uploader};
 use deadlib_log::warn;
-use serde::Deserialize;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use protocol_wire::{Ticket, decode_ticket};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-pub use library::song_id;
-pub use protocol::{QueueEntry, RequestedChart};
+/// Environment variable that, when set, replaces the ArrowCloud API base for
+/// the ticket call (for example `http://127.0.0.1:8787`). Intended for local
+/// testing; never set this in production.
+pub const ENV_BASE_URL_OVERRIDE: &str = "DEADSYNC_REQUESTLINE_URL";
 
-const DEFAULT_BASE_URL: &str = "https://api.arrowcloud.dance";
-const BASE_URL_ENV: &str = "DEADSYNC_REQUESTLINE_URL";
+/// A presigned PUT of the largest accepted library finishes well within this.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// What the options screen can say about requestline right now.
+/// What the options screen can say about Requestline right now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Status {
-    /// Turned off (or ArrowCloud is off) in Online Score Services > ArrowCloud Options.
+    /// Requestline or ArrowCloud is turned off.
     #[default]
     Off,
-    /// On, but the chosen side has no joined, signed-in ArrowCloud profile.
+    /// The chosen side has no joined, signed-in ArrowCloud profile.
     NoKey,
     /// Getting a ticket or connecting.
     Checking,
@@ -55,7 +49,7 @@ pub enum Status {
         page: String,
         requests_open: bool,
     },
-    /// The ArrowCloud account has no requestline page yet.
+    /// The ArrowCloud account has no Requestline page yet.
     NotSetUp,
     /// ArrowCloud rejected the key.
     BadKey,
@@ -65,8 +59,32 @@ pub enum Status {
     Unreachable,
 }
 
-static STATUS: LazyLock<Arc<Mutex<Status>>> = LazyLock::new(|| Arc::new(Mutex::new(Status::Off)));
-static QUEUE: LazyLock<Arc<QueueCell>> = LazyLock::new(|| Arc::new(QueueCell::default()));
+impl Status {
+    /// Retrying can't change these until the account, key or build does.
+    #[must_use]
+    pub const fn is_final(&self) -> bool {
+        matches!(self, Self::NotSetUp | Self::BadKey | Self::Upgrade)
+    }
+}
+
+/// One request in the page's queue: what the game needs to find and credit it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub id: String,
+    /// `Pack/SongDir`, the same id the library upload uses.
+    pub song_id: String,
+    pub title: String,
+    /// The requester's ArrowCloud alias.
+    pub name: String,
+    /// The chart asked for; `None` leaves the choice to the player.
+    pub chart: Option<RequestedChart>,
+}
+
+/// The chart a viewer picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestedChart {
+    pub hash: String,
+}
 
 /// The page's queue as the server last sent it, first to play first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -76,160 +94,59 @@ pub struct QueueSnapshot {
     pub entries: Vec<QueueEntry>,
 }
 
-/// Where the connection thread leaves the queue for the game thread. The lock
-/// is only held to swap an `Arc`, so a reader never waits on the network.
-#[derive(Debug, Default)]
-pub(crate) struct QueueCell {
-    current: Mutex<Option<Arc<QueueSnapshot>>>,
-    generation: AtomicU64,
-    /// Requests that arrived since the game last asked, oldest first.
-    fresh: Mutex<Vec<QueueEntry>>,
-    has_fresh: AtomicBool,
+/// What the game tells the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Check that the server has this machine's library.
+    SyncLibrary,
+    /// A song started (not a restart): its first request leaves the queue.
+    Started {
+        song_id: String,
+        chart_hash: String,
+        at: Instant,
+    },
+    /// A started song was passed, failed or quit.
+    Ended { song_id: String, at: Instant },
+    /// Open or close the page's requests. Dropped unless linked.
+    SetOpen(bool),
+    /// Take a request off the queue without playing it. Dropped unless linked.
+    Remove(String),
 }
 
-/// More than this many unread new requests means nobody is reading; keep the
-/// newest.
-const FRESH_KEPT: usize = 64;
-
-impl QueueCell {
-    /// A queue from a `state` message. The same queue again (only the open
-    /// switch or the rules changed) keeps its generation.
-    fn publish(&self, entries: Vec<QueueEntry>) {
-        let Ok(mut current) = self.current.lock() else {
-            return;
-        };
-        if current.as_ref().is_some_and(|q| q.entries == entries) {
-            return;
-        }
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        *current = Some(Arc::new(QueueSnapshot { generation, entries }));
-    }
-
-    /// Not linked: there is no queue to show, rather than a stale one.
-    fn clear(&self) {
-        let Ok(mut current) = self.current.lock() else {
-            return;
-        };
-        if current.take().is_some() {
-            self.generation.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    fn push_new(&self, fresh: Vec<QueueEntry>) {
-        let Ok(mut pending) = self.fresh.lock() else {
-            return;
-        };
-        pending.extend(fresh);
-        let over = pending.len().saturating_sub(FRESH_KEPT);
-        pending.drain(..over);
-        self.has_fresh.store(true, Ordering::Release);
-    }
-
-    fn take_new(&self) -> Vec<QueueEntry> {
-        if !self.has_fresh.swap(false, Ordering::AcqRel) {
-            return Vec::new();
-        }
-        self.fresh
-            .lock()
-            .map(|mut pending| std::mem::take(&mut *pending))
-            .unwrap_or_default()
-    }
-
-    fn snapshot(&self) -> Option<Arc<QueueSnapshot>> {
-        self.current.lock().ok().and_then(|q| q.clone())
-    }
-
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
+/// What the worker publishes, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// Every status but `Linked` also means there is no queue.
+    Status(Status),
+    /// The whole queue while linked, published when it changes.
+    Queue(Vec<QueueEntry>),
+    /// Requests that arrived while linked, oldest first. Never the queue that
+    /// was already there when the socket (re)connected.
+    Arrived(Vec<QueueEntry>),
 }
 
-/// The queue while linked to the page; `None` when off or not connected.
-#[must_use]
-pub fn queue_snapshot() -> Option<Arc<QueueSnapshot>> {
-    QUEUE.snapshot()
-}
-
-/// Requests that arrived since the last call, oldest first. Never the queue
-/// already there when the game (re)connected. Cheap when there are none.
-#[must_use]
-pub fn take_new_requests() -> Vec<QueueEntry> {
-    QUEUE.take_new()
-}
-
-/// Cheap change check: compare with the last value seen before taking a
-/// snapshot.
-#[must_use]
-pub fn queue_generation() -> u64 {
-    QUEUE.generation()
-}
-static CONNECTION: Mutex<Option<Handle>> = Mutex::new(None);
-/// A key ArrowCloud refused. Not retried until the key or the settings change.
-static REJECTED_KEY: Mutex<Option<String>> = Mutex::new(None);
-
-#[must_use]
-pub fn status() -> Status {
-    STATUS.lock().map(|s| s.clone()).unwrap_or_default()
-}
-
-fn set_status(status: Status) {
-    if let Ok(mut current) = STATUS.lock() {
-        *current = status;
-    }
-}
-
+/// The ticket call's base URL: ArrowCloud unless overridden for testing.
 fn base_url() -> String {
-    std::env::var(BASE_URL_ENV)
+    std::env::var(ENV_BASE_URL_OVERRIDE)
         .ok()
         .map(|value| value.trim().trim_end_matches('/').to_owned())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())
-}
-
-/// The streamer's ArrowCloud key, or the status that explains why there is
-/// none (requestline or ArrowCloud off, or no joined, non-guest profile).
-fn api_key() -> Result<String, Status> {
-    let cfg = deadsync_config::runtime::get();
-    // An ArrowCloud feature: off whenever ArrowCloud itself is off.
-    if !cfg.enable_arrowcloud || !cfg.requestline.enabled {
-        return Err(Status::Off);
-    }
-    let side = match cfg.requestline.side {
-        RequestlineSide::P1 => PlayerSide::P1,
-        RequestlineSide::P2 => PlayerSide::P2,
-    };
-    if !profile::is_session_side_joined(side) || profile::is_session_side_guest(side) {
-        return Err(Status::NoKey);
-    }
-    let key = profile::get_for_side(side).arrowcloud_api_key;
-    let key = key.trim();
-    if key.is_empty() {
-        return Err(Status::NoKey);
-    }
-    Ok(key.to_owned())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Ticket {
-    ticket: String,
-    web_socket_url: String,
-    #[serde(default)]
-    page_name: Option<String>,
+        .unwrap_or_else(|| crate::arrowcloud::api_base_url().to_owned())
 }
 
 /// Maps the ticket call's answer.
 fn ticket_from_response(status: u16, body: &str) -> Result<Ticket, TargetError> {
     match status {
-        200 => serde_json::from_str(body).map_err(|error| {
-            warn!("requestline: unreadable ticket: {error}");
+        200 => decode_ticket(body).map_err(|error| {
+            warn!("Could not read the Requestline ticket: {error}");
             TargetError::Unreachable
         }),
         401 | 403 => Err(TargetError::BadKey),
         404 => Err(TargetError::NoPage),
+        426 => Err(TargetError::Upgrade),
         status => {
             warn!(
-                "requestline: ticket call answered {status}: {}",
+                "Requestline ticket call answered {status}: {}",
                 network::log_body_snippet(body)
             );
             Err(TargetError::Unreachable)
@@ -237,8 +154,8 @@ fn ticket_from_response(status: u16, body: &str) -> Result<Ticket, TargetError> 
     }
 }
 
-fn fetch_ticket(key: &str) -> Result<Ticket, TargetError> {
-    let bearer = format!("Bearer {key}");
+fn fetch_ticket(api_key: &str) -> Result<Ticket, TargetError> {
+    let bearer = format!("Bearer {api_key}");
     let response = network::get_agent()
         .post(&format!("{}/v1/requestline/ticket", base_url()))
         .header("Authorization", &bearer)
@@ -247,26 +164,12 @@ fn fetch_ticket(key: &str) -> Result<Ticket, TargetError> {
         .build()
         .send_empty()
         .map_err(|error| {
-            warn!("requestline: could not reach ArrowCloud: {error}");
+            warn!("Could not reach ArrowCloud for a Requestline ticket: {error}");
             TargetError::Unreachable
         })?;
     let status = response.status().as_u16();
     let body = network::read_text_body_or_empty(response);
     ticket_from_response(status, &body)
-}
-
-/// Percent-encodes a query value (RFC 3986 unreserved characters pass).
-fn encode_query(value: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 fn socket_url(ticket: &Ticket) -> String {
@@ -278,33 +181,21 @@ fn socket_url(ticket: &Ticket) -> String {
     format!(
         "{}{separator}ticket={}",
         ticket.web_socket_url,
-        encode_query(&ticket.ticket)
+        percent_encode(&ticket.ticket)
     )
 }
 
-/// The real world: ArrowCloud for tickets, the song cache for the library.
-struct LiveEnv {
-    /// `(song cache generation, library)`, so returning to song select
+/// ArrowCloud for tickets, the song cache for the library.
+struct LiveEnv<'a> {
+    api_key: &'a str,
+    /// `(song cache generation, JSON, hash)`, so returning to song select
     /// doesn't re-hash every song.
     cached: Option<(u64, Arc<Vec<u8>>, String)>,
 }
 
-impl Env for LiveEnv {
+impl Env for LiveEnv<'_> {
     fn target(&mut self) -> Result<Target, TargetError> {
-        let key = api_key().map_err(TargetError::Off)?;
-        if REJECTED_KEY
-            .lock()
-            .is_ok_and(|rejected| rejected.as_deref() == Some(key.as_str()))
-        {
-            return Err(TargetError::BadKey);
-        }
-        let ticket = fetch_ticket(&key).inspect_err(|error| {
-            if *error == TargetError::BadKey
-                && let Ok(mut rejected) = REJECTED_KEY.lock()
-            {
-                *rejected = Some(key.clone());
-            }
-        })?;
+        let ticket = fetch_ticket(self.api_key)?;
         Ok(Target {
             url: socket_url(&ticket),
             page_name: ticket.page_name,
@@ -333,11 +224,12 @@ impl Env for LiveEnv {
 
     fn uploader(&self) -> Uploader {
         Arc::new(|url: &str, bytes: Vec<u8>| {
-            // Presigned S3 link: no Authorization header, the URL grants access.
-            network::get_streaming_agent()
+            // A presigned URL grants access by itself: no Authorization header.
+            network::get_agent()
                 .put(url)
                 .header("Content-Type", "application/gzip")
                 .config()
+                .timeout_global(Some(UPLOAD_TIMEOUT))
                 .http_status_as_error(false)
                 .build()
                 .send(&bytes[..])
@@ -347,143 +239,20 @@ impl Env for LiveEnv {
     }
 }
 
-/// Starts the connection thread unless it's already running. Never blocks.
-fn ensure_running() -> Option<std::sync::mpsc::Sender<Command>> {
-    let mut connection = CONNECTION.lock().ok()?;
-    if let Some(handle) = connection.as_ref()
-        && handle.is_running()
-    {
-        return Some(handle.tx.clone());
-    }
-    // Check cheaply on this thread first, so a disabled feature or a missing
-    // profile doesn't spawn a thread on every song select.
-    if let Err(status) = api_key() {
-        set_status(status);
-        *connection = None;
-        return None;
-    }
-    set_status(Status::Checking);
-    match connection::spawn(
-        LiveEnv { cached: None },
-        STATUS.clone(),
-        QUEUE.clone(),
-        Timing::default(),
-    ) {
-        Ok(handle) => {
-            let tx = handle.tx.clone();
-            *connection = Some(handle);
-            Some(tx)
-        }
-        Err(error) => {
-            warn!("requestline: could not start the connection thread: {error}");
-            set_status(Status::Unreachable);
-            None
-        }
-    }
-}
-
-fn stop_connection(wait: Duration) {
-    let handle = CONNECTION.lock().ok().and_then(|mut c| c.take());
-    let Some(handle) = handle else {
-        return;
+/// Blocks only its dedicated worker until `cancel` is set or `commands`
+/// disconnects. Publishes a final status (`NotSetUp`, `BadKey`, `Upgrade`)
+/// and returns when retrying can't help; the caller decides when to try again.
+pub fn run(
+    api_key: &str,
+    commands: &Receiver<Command>,
+    cancel: &AtomicBool,
+    mut publish: impl FnMut(Update),
+) {
+    let env = LiveEnv {
+        api_key,
+        cached: None,
     };
-    handle.stop();
-    // The stopped thread no longer writes the queue; forget it here.
-    QUEUE.clear();
-    let deadline = Instant::now() + wait;
-    while !handle.join.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if handle.join.is_finished() {
-        let _ = handle.join.join();
-    }
-}
-
-/// Entering song select: connect if needed, then make sure the server has
-/// this machine's library. Does nothing when requestline is off.
-pub fn sync_library_if_needed() {
-    if let Some(tx) = ensure_running() {
-        let _ = tx.send(Command::SyncLibrary);
-    }
-}
-
-/// After the requestline settings change: reconnect with the new profile, or
-/// stop when turned off.
-pub fn on_settings_changed() {
-    if let Ok(mut rejected) = REJECTED_KEY.lock() {
-        *rejected = None;
-    }
-    // The old thread closes its socket on its own; don't hold up the game.
-    stop_connection(Duration::ZERO);
-    // Sets Off / NoKey itself when there's nothing to connect with.
-    let _ = ensure_running();
-}
-
-/// Send a queue change. Does nothing unless linked; the new queue arrives
-/// in the server's reply.
-fn send_queue_action(action: QueueAction) {
-    if !matches!(status(), Status::Linked { .. }) {
-        return;
-    }
-    let Some(tx) = CONNECTION
-        .lock()
-        .ok()
-        .and_then(|c| c.as_ref().map(|h| h.tx.clone()))
-    else {
-        return;
-    };
-    let _ = tx.send(Command::Queue(action));
-}
-
-/// The in-game requests switch: open or close the page's requests.
-pub fn set_requests_open(open: bool) {
-    send_queue_action(QueueAction::SetOpen(open));
-}
-
-/// Take a request off the queue without playing it.
-pub fn remove_request(id: String) {
-    send_queue_action(QueueAction::Remove { id });
-}
-
-/// A song started (not a restart): its first request leaves the queue.
-/// Fire and forget; never blocks gameplay.
-pub fn on_song_started(simfile_path: &Path, chart_hash: &str) {
-    let Some(song_id) = song_id(simfile_path) else {
-        return;
-    };
-    if let Some(tx) = ensure_running() {
-        let _ = tx.send(Command::Started {
-            song_id,
-            chart_hash: chart_hash.trim().to_ascii_lowercase(),
-            at: Instant::now(),
-        });
-    }
-}
-
-/// Gameplay ended without a restart (passed, failed or quit): the page shows
-/// the song as last played instead of playing now. Fire and forget.
-pub fn on_song_ended(simfile_path: &Path) {
-    let Some(song_id) = song_id(simfile_path) else {
-        return;
-    };
-    // Only worth telling a connection that's already up; an `ended` alone
-    // never needs to start one.
-    let tx = CONNECTION
-        .lock()
-        .ok()
-        .and_then(|c| c.as_ref().filter(|h| h.is_running()).map(|h| h.tx.clone()));
-    if let Some(tx) = tx {
-        let _ = tx.send(Command::Ended {
-            song_id,
-            at: Instant::now(),
-        });
-    }
-}
-
-/// App exit: close the socket cleanly so the page sees the game leave now
-/// rather than when API Gateway notices.
-pub fn shutdown() {
-    stop_connection(Duration::from_millis(1500));
+    connection::run(env, commands, cancel, &Timing::default(), &mut publish);
 }
 
 #[cfg(test)]
@@ -519,6 +288,7 @@ mod tests {
             ),
             Err(TargetError::NoPage)
         );
+        assert_eq!(ticket_from_response(426, ""), Err(TargetError::Upgrade));
         for status in [500, 503, 504] {
             assert_eq!(
                 ticket_from_response(status, ""),
@@ -542,5 +312,24 @@ mod tests {
             socket_url(&ticket("a b/+", "wss://h/ws?x=1")),
             "wss://h/ws?x=1&ticket=a%20b%2F%2B"
         );
+    }
+
+    #[test]
+    fn final_statuses_are_the_ones_retrying_cannot_fix() {
+        let finals = [Status::NotSetUp, Status::BadKey, Status::Upgrade];
+        assert!(finals.iter().all(Status::is_final));
+        let linked = Status::Linked {
+            page: String::new(),
+            requests_open: true,
+        };
+        for status in [
+            Status::Off,
+            Status::NoKey,
+            Status::Checking,
+            linked,
+            Status::Unreachable,
+        ] {
+            assert!(!status.is_final(), "{status:?}");
+        }
     }
 }

@@ -429,19 +429,19 @@ impl App {
             });
         }
         let key = &mut self.select_music_requestline_key;
-        let queue_generation = deadsync_online::requestline::queue_generation();
-        let status = deadsync_online::requestline::status();
+        let queue_generation = self.requestline.queue_generation();
+        let status = self.requestline.status();
         let queue_changed = key.queue_generation != queue_generation;
-        if !resend && !queue_changed && key.status == status {
+        if !resend && !queue_changed && key.status == *status {
             return None;
         }
         // The snapshot may be newer than `queue_generation`; the next frame
         // sees the counter moved and sends it again.
-        let queue = deadsync_online::requestline::queue_snapshot();
+        let queue = self.requestline.queue_snapshot();
         let new_requests =
             queue_changed && has_new_requests(key.seen.as_deref(), queue.as_deref());
         key.queue_generation = queue_generation;
-        key.status.clone_from(&status);
+        key.status.clone_from(status);
         if queue.is_some() {
             key.seen.clone_from(&queue);
         }
@@ -449,7 +449,7 @@ impl App {
             enabled: true,
             side: policy.side,
             visual: policy.visual,
-            status,
+            status: status.clone(),
             queue,
             new_requests,
         })
