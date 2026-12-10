@@ -77,19 +77,6 @@ named_choice! {
     }
 }
 
-impl RequestlineSound {
-    /// The sound effect to play, or `None` for Off.
-    pub const fn asset_path(self) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Coin => Some("assets/sounds/requestline/coin.ogg"),
-            Self::Chime => Some("assets/sounds/requestline/chime.ogg"),
-            Self::DingDong => Some("assets/sounds/requestline/dingdong.ogg"),
-            Self::Pop => Some("assets/sounds/requestline/pop.ogg"),
-            Self::Selector => Some("assets/sounds/requestline/selector.ogg"),
-        }
-    }
-}
 
 named_choice! {
     /// When a request arrives mid-song: hold the sound until the song is over,
@@ -112,20 +99,6 @@ named_choice! {
     }
 }
 
-impl RequestlineVisual {
-    /// The emoji drawn on the toast, or `None` for Off. All five are in
-    /// deadsync's bitmap emoji font.
-    pub const fn emoji(self) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Notes => Some("\u{1F3B5}"),
-            Self::Ticket => Some("\u{1F39F}"),
-            Self::Disc => Some("\u{1F4BF}"),
-            Self::Bell => Some("\u{1F514}"),
-            Self::Radio => Some("\u{1F4FB}"),
-        }
-    }
-}
 
 named_choice! {
     /// Where the toast sits. Auto takes the corner opposite the requests
@@ -238,7 +211,5 @@ mod tests {
         assert_eq!(RequestlineSound::parse(" chime "), Some(RequestlineSound::Chime));
         assert_eq!(RequestlineSound::from_index(99), RequestlineSound::Off);
         assert_eq!(RequestlineVisual::Radio.index(), 5);
-        assert!(RequestlineSound::ALL[1..].iter().all(|s| s.asset_path().is_some()));
-        assert!(RequestlineVisual::ALL[1..].iter().all(|v| v.emoji().is_some()));
     }
 }

@@ -15,6 +15,7 @@ use deadsync_config::requestline::{
 };
 use deadsync_profile::PlayerSide;
 use deadsync_theme_simply_love::screens::components::shared::request_toast::ToastSpot;
+use deadsync_theme_simply_love::screens::components::shared::requestline_style;
 use deadsync_online::requestline::QueueEntry;
 use std::time::{Duration, Instant};
 
@@ -167,7 +168,7 @@ impl App {
         let now_due = alerts.arrive(&fresh, &options, in_song, now);
         let held_due = alerts.release(&options, in_song);
         if (now_due || held_due)
-            && let Some(path) = options.sound.asset_path()
+            && let Some(path) = requestline_style::sound_path(options.sound)
         {
             deadlib_log::info!(
                 "requestline: new-request sound {}{}",
@@ -178,7 +179,7 @@ impl App {
         }
 
         let alerts = &mut self.requestline_alerts;
-        let (Some(visibility), Some(emoji)) = (alerts.visibility(now), options.visual.emoji())
+        let (Some(visibility), Some(emoji)) = (alerts.visibility(now), requestline_style::popup_icon(options.visual))
         else {
             return;
         };

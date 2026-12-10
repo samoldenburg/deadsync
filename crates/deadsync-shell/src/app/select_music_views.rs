@@ -398,8 +398,9 @@ impl App {
             let status = deadsync_online::requestline::status();
             let generation = deadsync_online::requestline::queue_generation();
             let side = config.requestline.side;
-            // The chip borrows the popup's icon; a note while the popup is off.
-            let icon = config.requestline.visual.emoji().unwrap_or("\u{1F3B5}");
+            let icon = deadsync_theme_simply_love::screens::components::shared::requestline_style::chip_icon(
+                config.requestline.visual,
+            );
             select_music::requestline_view_stale(
                 &self.state.screens.select_music_state,
                 enabled,

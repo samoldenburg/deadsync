@@ -38,7 +38,9 @@ pub(super) fn apply_requestline_alert_choice(
     match row {
         SubRowId::RequestlineNotifySound => {
             alerts.sound = RequestlineSound::from_index(index);
-            return Some(alerts.sound.asset_path());
+            return Some(
+                crate::screens::components::shared::requestline_style::sound_path(alerts.sound),
+            );
         }
         SubRowId::RequestlineSoundTiming => {
             alerts.sound_timing = RequestlineSoundTiming::from_index(index);
