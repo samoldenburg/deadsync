@@ -1171,7 +1171,7 @@ mod tests {
         assert!(SFX_PATHS.contains(&ECS15_EVAL_PASSED_SFX));
         for sound in deadsync_config::requestline::RequestlineSound::ALL {
             if let Some(path) =
-                crate::screens::components::shared::requestline_style::sound_path(*sound)
+                crate::screens::components::shared::requestline_style::sound_path(sound)
             {
                 assert!(SFX_PATHS.contains(&path), "{path} is not prepared");
             }

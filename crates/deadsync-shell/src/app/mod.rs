@@ -8,7 +8,6 @@ mod audio_requests;
 mod browser_skin;
 mod commands;
 mod config_requests;
-mod requestline_alerts;
 #[cfg(test)]
 mod course_transition_tests;
 #[cfg(all(test, target_os = "windows"))]
@@ -23,6 +22,7 @@ mod lua_loading;
 mod option_previews;
 mod profile_requests;
 mod reflex_runtime;
+mod requestline_alerts;
 mod screen_nav;
 mod screenshot;
 mod select_music_views;
@@ -328,6 +328,8 @@ struct FramePolicy {
     show_select_music_video_banners: bool,
     show_course_individual_scores: bool,
     show_version_overlay: bool,
+    /// Requestline's alert settings while Requestline and ArrowCloud are both on.
+    requestline: Option<config::requestline::RequestlineOptions>,
 }
 
 impl FramePolicy {
@@ -349,6 +351,8 @@ impl FramePolicy {
             show_select_music_video_banners: config.show_select_music_video_banners,
             show_course_individual_scores: config.show_course_individual_scores,
             show_version_overlay: config.show_version_overlay,
+            requestline: (config.requestline.enabled && config.enable_arrowcloud)
+                .then_some(config.requestline),
         }
     }
 }
@@ -1784,7 +1788,7 @@ pub struct App {
     gameplay_sfx: GameplaySfx,
     gameplay_live_textures: GameplayLiveTextures,
     ui_sfx: audio_requests::UiSfx,
-    /// Requestline's new-request sound and popup.
+    /// Requestline's new-request sound and the newest arrival for the popup.
     requestline_alerts: requestline_alerts::RequestAlerts,
     /// At most one CPU-only Gameplay or Practice construction job. Song Lua charts build
     /// their retained actor session here so the application thread can
@@ -1956,6 +1960,7 @@ pub struct App {
     twitch: crate::twitch::Runtime,
     twitch_chat: Box<crate::mounted_theme::ChatPresentation>,
     twitch_chat_sides: Option<(CurrentScreen, [bool; MAX_PLAYERS])>,
+    request_toast: Box<crate::mounted_theme::RequestToastPresentation>,
     qr_login: crate::qr_login::Service,
     score_import: crate::score_import::Service,
     sync_analysis: crate::sync_analysis::Service,
@@ -4887,6 +4892,7 @@ impl App {
         }
         let frame_policy = self.frame_policy;
         self.twitch.sync(self.frame_config.twitch);
+        self.update_requestline_alerts(frame_policy.requestline, maintenance_started);
         if work_caps & frame_work::SMX_CONFIG != 0 {
             self.reconcile_smx_assignment(frame_policy.smx);
             self.apply_smx_managed_preset(frame_policy.smx);
@@ -5725,6 +5731,7 @@ impl App {
         let gameplay_presentation = theme.gameplay;
         let practice_gameplay_presentation = theme.practice_gameplay;
         let twitch_chat = (theme.chat)();
+        let request_toast = (theme.request_toast)();
         let ui_sfx = audio_requests::UiSfx::prepare(&mut audio, ActiveTheme::SOUNDS, theme_resources.sounds);
         let audio_options = audio_requests::options_view(&audio);
         let state = AppState::new(
@@ -5850,6 +5857,7 @@ impl App {
             twitch: crate::twitch::Runtime::default(),
             twitch_chat,
             twitch_chat_sides: None,
+            request_toast,
             qr_login: crate::qr_login::Service::default(),
             score_import: crate::score_import::Service::default(),
             sync_analysis: crate::sync_analysis::Service::new(dirs.null_or_die_cache_file()),
@@ -8532,16 +8540,7 @@ impl App {
 
         if self.frame_config.twitch.enabled {
             let screen = self.state.screens.current_screen;
-            let sides = match self.twitch_chat_sides {
-                Some((previous, sides)) if previous == screen => sides,
-                _ => {
-                    let session = profile::get_session_snapshot();
-                    let sides = [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2]
-                        .map(|side| session.side_joined(side));
-                    self.twitch_chat_sides = Some((screen, sides));
-                    sides
-                }
-            };
+            let sides = self.overlay_sides(screen);
             let (entries, revision) = self.twitch.snapshot();
             self.twitch_chat.push_chat(
                 &mut actors,
@@ -8630,10 +8629,24 @@ impl App {
         }
 
         let now = Instant::now();
-        self.append_requestline_alert_actors(&mut actors, now);
+        self.push_request_toast_actors(&mut actors, now);
         self.append_screenshot_overlay_actors(&mut actors, now);
 
         (actors, CLEAR, gameplay_segments)
+    }
+
+    /// Joined sides for the chat and request overlays, read once per screen.
+    fn overlay_sides(&mut self, screen: CurrentScreen) -> [bool; MAX_PLAYERS] {
+        match self.twitch_chat_sides {
+            Some((previous, sides)) if previous == screen => sides,
+            _ => {
+                let session = profile::get_session_snapshot();
+                let sides = [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2]
+                    .map(|side| session.side_joined(side));
+                self.twitch_chat_sides = Some((screen, sides));
+                sides
+            }
+        }
     }
 
     fn push_frame_stats_overlay(&mut self, actors: &mut Vec<Actor>) {

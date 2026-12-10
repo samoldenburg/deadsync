@@ -322,7 +322,7 @@ pub(super) fn menu_items(state: &State) -> Option<Vec<select_music_menu::Item>> 
         // Not connected: say why, and offer nothing to do.
         return Some(vec![Item {
             top_label: TextContent::Static("Requestline"),
-            bottom_label: TextContent::Shared(crate::screens::options::requestline_status_label(
+            bottom_label: TextContent::Shared(crate::screens::components::shared::requestline_style::status_label(
                 &view.status,
             )),
             action: Action::RequestlineStatus,

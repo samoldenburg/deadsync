@@ -271,12 +271,12 @@ pub enum ItemId {
     AcResultDialogs,
     AcQrLogin,
     AcRequestline,
-    AcRequestlineProfile,
+    AcRequestlineSide,
     AcRequestlineStatus,
-    AcRequestlineNotifySound,
+    AcRequestlineSound,
     AcRequestlineSoundTiming,
-    AcRequestlineNotifyVisual,
-    AcRequestlineToastCorner,
+    AcRequestlinePopupIcon,
+    AcRequestlinePopupCorner,
 
     // Online Scoring submenu (launcher)
     OsGsBsOptions,
