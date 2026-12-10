@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 // --- Constants ---
-const BAR_H: f32 = 32.0;
+pub const BAR_H: f32 = 32.0;
 const AVATAR_SIZE: f32 = 32.0;
 const TEXT_CACHE_LIMIT: usize = 512;
 
@@ -342,7 +342,7 @@ fn build_with_context(params: ScreenBarParams, context: ScreenBarContext) -> Act
             ));
 
             // Small side texts (Miso), positioned like Simply Love credits
-            let text_zoom = wide_scale(0.8, 0.9);
+            let (margin_x, text_zoom) = footer_side_text_metrics();
 
             if let Some(avatar) = params.left_avatar {
                 children.push(act!(sprite(avatar.texture_key):
@@ -362,7 +362,6 @@ fn build_with_context(params: ScreenBarParams, context: ScreenBarContext) -> Act
             }
 
             if let Some(text) = left_text {
-                let margin_x = wide_scale(38.0, 45.0);
                 children.push(act!(text:
                     align(0.0, 1.0): // horizalign,left; vertalign,bottom
                     xy(margin_x, BAR_H - 9.0):
@@ -383,7 +382,6 @@ fn build_with_context(params: ScreenBarParams, context: ScreenBarContext) -> Act
                 ));
             }
             if let Some(text) = right_text {
-                let margin_x = wide_scale(38.0, 45.0);
                 children.push(act!(text:
                     align(1.0, 1.0): // horizalign,right; vertalign,bottom
                     xy(screen_width() - margin_x, BAR_H - 9.0):
