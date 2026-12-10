@@ -298,8 +298,8 @@ pub(super) fn toggled_open(state: &State) -> Option<bool> {
     linked(state).map(|open| !open)
 }
 
-/// Cancel for the request the wheel is on, listed first in the menu.
-pub(super) fn highlighted_item(state: &State) -> Option<select_music_menu::Item> {
+/// Cancel for the request the wheel is on.
+fn highlighted_item(state: &State) -> Option<select_music_menu::Item> {
     let (index, _) = highlighted(state)?;
     linked(state)?;
     let entry = &queue(state)[index];
@@ -365,5 +365,9 @@ pub(super) fn menu_items(state: &State) -> Option<Vec<select_music_menu::Item>> 
     } else {
         ITEM_OPEN_REQUESTS
     };
-    Some(vec![queue_item, switch_item])
+    let mut items = Vec::with_capacity(3);
+    items.push(queue_item);
+    items.extend(highlighted_item(state));
+    items.push(switch_item);
+    Some(items)
 }

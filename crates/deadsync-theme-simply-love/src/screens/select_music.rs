@@ -5564,7 +5564,6 @@ fn build_select_music_menu(state: &State) -> select_music_menu::MenuLists {
 
     let mut standalone = Vec::with_capacity(10);
     standalone.push(select_music_menu::ITEM_GO_BACK);
-    standalone.extend(requests::highlighted_item(state));
     if state.policy.profile_switch {
         standalone.push(select_music_menu::ITEM_SWITCH_PROFILE);
     }
@@ -21850,9 +21849,11 @@ mod tests {
     }
 
     fn menu_actions(state: &super::State) -> Vec<super::select_music_menu::Action> {
-        super::requests::highlighted_item(state)
+        super::requests::menu_items(state)
+            .unwrap_or_default()
             .into_iter()
             .map(|item| item.action)
+            .filter(|action| *action == super::select_music_menu::Action::CancelRequest)
             .collect()
     }
 
@@ -21869,7 +21870,15 @@ mod tests {
         super::requests::apply_view(&mut state, requests_view(linked(true), &[r1, r2, r3], 1));
         assert!(menu_actions(&state).is_empty(), "not on the Requests view");
         assert!(super::requests::play_next(&mut state));
-        assert_eq!(menu_actions(&state), [Action::CancelRequest]);
+        assert_eq!(
+            super::requests::menu_items(&state)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.action)
+                .collect::<Vec<_>>(),
+            [Action::PlayNextRequest, Action::CancelRequest, Action::ToggleRequests],
+            "Cancel sits in the Requestline... category"
+        );
 
         // Cancel takes it off; the wheel lands on the one after it.
         assert_eq!(super::requests::cancel_highlighted(&mut state).as_deref(), Some("r1"));
