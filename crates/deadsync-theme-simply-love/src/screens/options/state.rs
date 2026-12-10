@@ -1733,23 +1733,32 @@ pub fn init(view: OptionsInitView) -> State {
         SubRowId::ArrowCloudQrLogin,
         arrowcloud_qr_login_when_choice_index(cfg.arrowcloud_qr_login_when),
     );
-    set_choice_by_id(
-        &mut state.sub[SubmenuKind::ArrowCloud].choice_indices,
-        ARROWCLOUD_OPTIONS_ROWS,
-        SubRowId::RequestlineEnabled,
-        yes_no_choice_index(cfg.requestline.enabled),
-    );
-    set_choice_by_id(
-        &mut state.sub[SubmenuKind::ArrowCloud].choice_indices,
-        ARROWCLOUD_OPTIONS_ROWS,
-        SubRowId::RequestlineProfile,
-        requestline_side_choice_index(cfg.requestline.side),
-    );
+    let requestline = cfg.requestline;
     for (row, index) in [
-        (SubRowId::RequestlineNotifySound, cfg.requestline.sound.index()),
-        (SubRowId::RequestlineSoundTiming, cfg.requestline.sound_timing.index()),
-        (SubRowId::RequestlineNotifyVisual, cfg.requestline.visual.index()),
-        (SubRowId::RequestlineToastCorner, cfg.requestline.corner.index()),
+        (
+            SubRowId::RequestlineEnabled,
+            yes_no_choice_index(requestline.enabled),
+        ),
+        (
+            SubRowId::RequestlineSide,
+            requestline_side_choice_index(requestline.side),
+        ),
+        (
+            SubRowId::RequestlineSound,
+            requestline_sound_choice_index(requestline.sound),
+        ),
+        (
+            SubRowId::RequestlineSoundTiming,
+            requestline_sound_timing_choice_index(requestline.sound_timing),
+        ),
+        (
+            SubRowId::RequestlinePopupIcon,
+            requestline_popup_icon_choice_index(requestline.visual),
+        ),
+        (
+            SubRowId::RequestlinePopupCorner,
+            requestline_popup_corner_choice_index(requestline.corner),
+        ),
     ] {
         set_choice_by_id(
             &mut state.sub[SubmenuKind::ArrowCloud].choice_indices,

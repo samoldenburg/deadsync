@@ -352,7 +352,7 @@ pub(super) fn menu_items(state: &State) -> Option<Vec<select_music_menu::Item>> 
         // Not connected: say why, and offer nothing to do.
         return Some(vec![item(
             crate::i18n::tr(S, "RequestlineStatus"),
-            crate::screens::options::requestline_status_label(&view.status),
+            crate::screens::components::shared::requestline_style::status_label(&view.status),
             Action::RequestlineStatus,
         )]);
     };

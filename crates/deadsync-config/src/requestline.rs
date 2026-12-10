@@ -1,10 +1,12 @@
-//! requestline: song requests through ArrowCloud. Machine-wide, off by default.
+//! Requestline: song requests through ArrowCloud. Machine-wide, off by default.
 use crate::ini::SimpleIni;
 use crate::options::load_bool_option;
 use crate::writer::{push_bool, push_line, push_section};
+use deadsync_core::preference_key::NormalizedAsciiKey;
+use std::str::FromStr;
 
-/// Which player's ArrowCloud profile requestline uses on this machine.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Which player's ArrowCloud profile Requestline uses on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RequestlineSide {
     #[default]
     P1,
@@ -12,107 +14,229 @@ pub enum RequestlineSide {
 }
 
 impl RequestlineSide {
+    pub const ALL: [Self; 2] = [Self::P1, Self::P2];
+
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::P1 => "P1",
             Self::P2 => "P2",
         }
     }
+}
 
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "p1" | "1" => Some(Self::P1),
-            "p2" | "2" => Some(Self::P2),
-            _ => None,
+impl FromStr for RequestlineSide {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some(key) = NormalizedAsciiKey::parse(s) else {
+            return Err(());
+        };
+        match key.as_str() {
+            "p1" | "1" => Ok(Self::P1),
+            "p2" | "2" => Ok(Self::P2),
+            _ => Err(()),
         }
     }
 }
 
-/// Declares a small setting saved by name: its variants in menu order, the
-/// first being the default.
-macro_rules! named_choice {
-    ($(#[$doc:meta])* $name:ident { $($variant:ident = $text:literal),+ $(,)? }) => {
-        $(#[$doc])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub enum $name {
-            #[default]
-            $($variant),+
+/// The sound a new request makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestlineSound {
+    #[default]
+    Off,
+    Coin,
+    Chime,
+    DingDong,
+    Pop,
+    Selector,
+}
+
+impl RequestlineSound {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Coin,
+        Self::Chime,
+        Self::DingDong,
+        Self::Pop,
+        Self::Selector,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Coin => "Coin",
+            Self::Chime => "Chime",
+            Self::DingDong => "DingDong",
+            Self::Pop => "Pop",
+            Self::Selector => "Selector",
         }
+    }
+}
 
-        impl $name {
-            /// Every value, in the order the options row lists them.
-            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+impl FromStr for RequestlineSound {
+    type Err = ();
 
-            pub const fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $text),+
-                }
-            }
-
-            pub fn parse(raw: &str) -> Option<Self> {
-                let raw = raw.trim();
-                Self::ALL.iter().copied().find(|v| v.as_str().eq_ignore_ascii_case(raw))
-            }
-
-            pub fn index(self) -> usize {
-                Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
-            }
-
-            pub fn from_index(index: usize) -> Self {
-                Self::ALL.get(index).copied().unwrap_or_default()
-            }
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some(key) = NormalizedAsciiKey::parse(s) else {
+            return Err(());
+        };
+        match key.as_str() {
+            "off" => Ok(Self::Off),
+            "coin" => Ok(Self::Coin),
+            "chime" => Ok(Self::Chime),
+            "dingdong" => Ok(Self::DingDong),
+            "pop" => Ok(Self::Pop),
+            "selector" => Ok(Self::Selector),
+            _ => Err(()),
         }
-    };
-}
-
-named_choice! {
-    /// The sound a new request makes. Off unless chosen.
-    RequestlineSound {
-        Off = "Off",
-        Coin = "Coin",
-        Chime = "Chime",
-        DingDong = "DingDong",
-        Pop = "Pop",
-        Selector = "Selector",
     }
 }
 
+/// When a request arrives mid-song: hold its sound until the song ends, or
+/// play it at once. The popup shows either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestlineSoundTiming {
+    #[default]
+    Hold,
+    Now,
+}
 
-named_choice! {
-    /// When a request arrives mid-song: hold the sound until the song is over,
-    /// or play it at once. The toast shows at once either way.
-    RequestlineSoundTiming {
-        Hold = "Hold",
-        Now = "Now",
+impl RequestlineSoundTiming {
+    pub const ALL: [Self; 2] = [Self::Hold, Self::Now];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hold => "Hold",
+            Self::Now => "Now",
+        }
     }
 }
 
-named_choice! {
-    /// The emoji on a new request's toast. Off shows no toast.
-    RequestlineVisual {
-        Off = "Off",
-        Notes = "Notes",
-        Ticket = "Ticket",
-        Disc = "Disc",
-        Bell = "Bell",
-        Radio = "Radio",
+impl FromStr for RequestlineSoundTiming {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some(key) = NormalizedAsciiKey::parse(s) else {
+            return Err(());
+        };
+        match key.as_str() {
+            "hold" => Ok(Self::Hold),
+            "now" => Ok(Self::Now),
+            _ => Err(()),
+        }
     }
 }
 
+/// The icon on a new request's popup. Off shows no popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestlineVisual {
+    #[default]
+    Off,
+    Notes,
+    Ticket,
+    Disc,
+    Bell,
+    Radio,
+}
 
-named_choice! {
-    /// Where the toast sits. Auto takes the corner opposite the requests
-    /// profile's side (P1 bottom right, P2 bottom left).
-    RequestlineToastCorner {
-        Auto = "Auto",
-        TopLeft = "TopLeft",
-        TopRight = "TopRight",
-        BottomLeft = "BottomLeft",
-        BottomRight = "BottomRight",
+impl RequestlineVisual {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Notes,
+        Self::Ticket,
+        Self::Disc,
+        Self::Bell,
+        Self::Radio,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Notes => "Notes",
+            Self::Ticket => "Ticket",
+            Self::Disc => "Disc",
+            Self::Bell => "Bell",
+            Self::Radio => "Radio",
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+impl FromStr for RequestlineVisual {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some(key) = NormalizedAsciiKey::parse(s) else {
+            return Err(());
+        };
+        match key.as_str() {
+            "off" => Ok(Self::Off),
+            "notes" => Ok(Self::Notes),
+            "ticket" => Ok(Self::Ticket),
+            "disc" => Ok(Self::Disc),
+            "bell" => Ok(Self::Bell),
+            "radio" => Ok(Self::Radio),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Where the popup sits. Auto follows the joined players: bottom right with
+/// only Player 1, bottom left with only Player 2, and bottom center between
+/// two players.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestlineToastCorner {
+    #[default]
+    Auto,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl RequestlineToastCorner {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::TopLeft => "TopLeft",
+            Self::TopRight => "TopRight",
+            Self::BottomLeft => "BottomLeft",
+            Self::BottomRight => "BottomRight",
+        }
+    }
+}
+
+impl FromStr for RequestlineToastCorner {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some(key) = NormalizedAsciiKey::parse(s) else {
+            return Err(());
+        };
+        match key.as_str() {
+            "auto" => Ok(Self::Auto),
+            "topleft" => Ok(Self::TopLeft),
+            "topright" => Ok(Self::TopRight),
+            "bottomleft" => Ok(Self::BottomLeft),
+            "bottomright" => Ok(Self::BottomRight),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RequestlineOptions {
     pub enabled: bool,
     pub side: RequestlineSide,
@@ -124,38 +248,29 @@ pub struct RequestlineOptions {
 
 const SECTION: &str = "Requestline";
 
+fn load_choice<T: FromStr>(conf: &SimpleIni, key: &str, default: T) -> T {
+    conf.get(SECTION, key)
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(default)
+}
+
 pub fn load(conf: &SimpleIni, default: RequestlineOptions) -> RequestlineOptions {
     RequestlineOptions {
         enabled: load_bool_option(conf, SECTION, "Enabled", default.enabled),
-        side: conf
-            .get(SECTION, "Profile")
-            .and_then(RequestlineSide::parse)
-            .unwrap_or(default.side),
-        sound: conf
-            .get(SECTION, "NotifySound")
-            .and_then(RequestlineSound::parse)
-            .unwrap_or(default.sound),
-        sound_timing: conf
-            .get(SECTION, "SoundDuringSongs")
-            .and_then(RequestlineSoundTiming::parse)
-            .unwrap_or(default.sound_timing),
-        visual: conf
-            .get(SECTION, "NotifyVisual")
-            .and_then(RequestlineVisual::parse)
-            .unwrap_or(default.visual),
-        corner: conf
-            .get(SECTION, "ToastCorner")
-            .and_then(RequestlineToastCorner::parse)
-            .unwrap_or(default.corner),
+        side: load_choice(conf, "Side", default.side),
+        sound: load_choice(conf, "NotifySound", default.sound),
+        sound_timing: load_choice(conf, "SoundTiming", default.sound_timing),
+        visual: load_choice(conf, "NotifyVisual", default.visual),
+        corner: load_choice(conf, "ToastCorner", default.corner),
     }
 }
 
 pub fn push_options(content: &mut String, options: RequestlineOptions) {
     push_section(content, "[Requestline]");
     push_bool(content, "Enabled", options.enabled);
-    push_line(content, "Profile", options.side.as_str());
+    push_line(content, "Side", options.side.as_str());
     push_line(content, "NotifySound", options.sound.as_str());
-    push_line(content, "SoundDuringSongs", options.sound_timing.as_str());
+    push_line(content, "SoundTiming", options.sound_timing.as_str());
     push_line(content, "NotifyVisual", options.visual.as_str());
     push_line(content, "ToastCorner", options.corner.as_str());
     content.push('\n');
@@ -172,8 +287,8 @@ mod tests {
             load(&ini, RequestlineOptions::default()),
             RequestlineOptions::default()
         );
-        assert!(!RequestlineOptions::default().enabled);
         let defaults = RequestlineOptions::default();
+        assert!(!defaults.enabled);
         assert_eq!(defaults.sound, RequestlineSound::Off, "alerts are opt-in");
         assert_eq!(defaults.visual, RequestlineVisual::Off);
         assert_eq!(defaults.sound_timing, RequestlineSoundTiming::Hold);
@@ -201,15 +316,34 @@ mod tests {
             "",
             "",
         );
+        assert!(saved.contains("Side=P2\n") && saved.contains("SoundTiming=Now\n"));
         ini.load_str(&saved);
         assert_eq!(
             crate::load::load_app_config(&ini, Default::default()).requestline,
             options
         );
-        assert_eq!(RequestlineSide::parse(" p1 "), Some(RequestlineSide::P1));
-        assert_eq!(RequestlineSide::parse("P3"), None);
-        assert_eq!(RequestlineSound::parse(" chime "), Some(RequestlineSound::Chime));
-        assert_eq!(RequestlineSound::from_index(99), RequestlineSound::Off);
-        assert_eq!(RequestlineVisual::Radio.index(), 5);
+    }
+
+    #[test]
+    fn requestline_choices_parse_their_saved_names() {
+        for side in RequestlineSide::ALL {
+            assert_eq!(side.as_str().parse(), Ok(side));
+        }
+        for sound in RequestlineSound::ALL {
+            assert_eq!(sound.as_str().parse(), Ok(sound));
+        }
+        for timing in RequestlineSoundTiming::ALL {
+            assert_eq!(timing.as_str().parse(), Ok(timing));
+        }
+        for visual in RequestlineVisual::ALL {
+            assert_eq!(visual.as_str().parse(), Ok(visual));
+        }
+        for corner in RequestlineToastCorner::ALL {
+            assert_eq!(corner.as_str().parse(), Ok(corner));
+        }
+        assert_eq!(" p1 ".parse(), Ok(RequestlineSide::P1));
+        assert_eq!("Ding-Dong".parse(), Ok(RequestlineSound::DingDong));
+        assert_eq!("P3".parse::<RequestlineSide>(), Err(()));
+        assert_eq!("Loud".parse::<RequestlineSound>(), Err(()));
     }
 }

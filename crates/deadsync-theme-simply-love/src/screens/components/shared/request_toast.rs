@@ -159,7 +159,7 @@ pub fn push(actors: &mut Vec<Actor>, toast: &RequestToast<'_>, assets: &dyn Asse
         second.push_str("  ");
         second.push_str(&crate::i18n::tr_fmt(
             "RequestToast",
-            "More",
+            "MoreRequests",
             &[("count", &toast.more.to_string())],
         ));
     }
