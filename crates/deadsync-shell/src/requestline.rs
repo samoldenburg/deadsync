@@ -170,7 +170,7 @@ impl Runtime {
             return;
         };
         self.refresh();
-        self.song_ended();
+        self.song_ended(false);
         self.send(Command::Started {
             song_id: song_id.clone(),
             chart_hash: chart_hash.trim().to_ascii_lowercase(),
@@ -179,12 +179,13 @@ impl Runtime {
         self.playing = Some(song_id);
     }
 
-    /// Gameplay ended without a restart (passed, failed or quit): the page
-    /// shows the started song as last played instead of playing now.
-    pub(crate) fn song_ended(&mut self) {
+    /// Gameplay ended without a restart. A passed or failed song shows on
+    /// the page as last played; a `quit` one puts its request back in line.
+    pub(crate) fn song_ended(&mut self, quit: bool) {
         if let Some(song_id) = self.playing.take() {
             self.send(Command::Ended {
                 song_id,
+                quit,
                 at: Instant::now(),
             });
         }

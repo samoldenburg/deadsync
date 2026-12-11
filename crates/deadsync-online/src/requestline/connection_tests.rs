@@ -105,6 +105,7 @@ impl Worker {
     fn ended(&self, song_id: &str, at: Instant) {
         self.send(Command::Ended {
             song_id: song_id.into(),
+            quit: false,
             at,
         });
     }
@@ -224,10 +225,12 @@ fn only_requests_that_arrive_while_connected_are_new() {
 
     let mut socket = server.link(HELLO_NULL);
     // What was already queued when the game connected is not news. Two
-    // arrive, then one leaves: only the two arrivals, once.
+    // arrive, then one leaves and comes back (a quit song puts it back in
+    // line): only the two arrivals, once.
     send(&mut socket, &state(&["r1"]));
     send(&mut socket, &state(&["r1", "r2", "r3"]));
     send(&mut socket, &state(&["r2", "r3"]));
+    send(&mut socket, &state(&["r1", "r2", "r3"]));
     drop(socket);
     let updates = worker.collect_until(|update| update == &Update::Status(Status::Unreachable));
     assert_eq!(
@@ -237,6 +240,7 @@ fn only_requests_that_arrive_while_connected_are_new() {
             ("queue", vec!["r1", "r2", "r3"]),
             ("arrived", vec!["r2", "r3"]),
             ("queue", vec!["r2", "r3"]),
+            ("queue", vec!["r1", "r2", "r3"]),
         ]
     );
 
@@ -389,6 +393,7 @@ fn a_new_start_supersedes_undelivered_reports() {
     };
     let end = |song: &str| Outgoing::Ended {
         song_id: song.into(),
+        quit: false,
     };
     let now = Instant::now();
     session.report(now, start("A"));

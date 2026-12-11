@@ -105,8 +105,13 @@ pub enum Command {
         chart_hash: String,
         at: Instant,
     },
-    /// A started song was passed, failed or quit.
-    Ended { song_id: String, at: Instant },
+    /// A started song was passed or failed, or `quit`: backed out of before
+    /// the end, which puts its request back in line.
+    Ended {
+        song_id: String,
+        quit: bool,
+        at: Instant,
+    },
     /// Open or close the page's requests. Dropped unless linked.
     SetOpen(bool),
     /// Take a request off the queue without playing it. Dropped unless linked.

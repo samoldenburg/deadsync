@@ -51,9 +51,11 @@ pub(super) enum Outgoing {
     Remove {
         id: String,
     },
-    /// The song finished, failed or was quit (not restarted). No reply.
+    /// The song finished or failed, or was quit (not restarted). A quit puts
+    /// its request back in line. No reply.
     Ended {
         song_id: String,
+        quit: bool,
     },
 }
 
@@ -87,9 +89,12 @@ impl Encode for Outgoing {
                 object.field_name(json_field!("type"), "remove");
                 object.field_name(json_field!("id"), id);
             }
-            Self::Ended { song_id } => {
+            Self::Ended { song_id, quit } => {
                 object.field_name(json_field!("type"), "ended");
                 object.field_name(json_field!("songId"), song_id);
+                if *quit {
+                    object.field_name(json_field!("quit"), &true);
+                }
             }
         });
     }
@@ -424,8 +429,16 @@ mod tests {
             (
                 Outgoing::Ended {
                     song_id: "altruism2/Bounce Back".into(),
+                    quit: false,
                 },
                 r#"{"type":"ended","songId":"altruism2/Bounce Back"}"#,
+            ),
+            (
+                Outgoing::Ended {
+                    song_id: "altruism2/Bounce Back".into(),
+                    quit: true,
+                },
+                r#"{"type":"ended","songId":"altruism2/Bounce Back","quit":true}"#,
             ),
         ];
         for (message, json) in cases {

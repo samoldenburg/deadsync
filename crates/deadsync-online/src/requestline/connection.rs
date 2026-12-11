@@ -298,7 +298,9 @@ fn keep_offline(command: Command, session: &mut Session) {
                 chart_hash,
             },
         ),
-        Command::Ended { song_id, at } => session.report(at, Outgoing::Ended { song_id }),
+        Command::Ended { song_id, quit, at } => {
+            session.report(at, Outgoing::Ended { song_id, quit })
+        }
         Command::SetOpen(_) | Command::Remove(_) => {
             debug!("Requestline is not connected; dropped {command:?}.");
         }
@@ -648,16 +650,20 @@ impl<E: Env> Live<'_, '_, E> {
         Ok(())
     }
 
-    /// Requests that weren't in the previous queue are new.
+    /// Requests not seen in any queue since linking are new. A request a quit
+    /// song put back in line was seen before, so it isn't.
     fn note_arrivals(&mut self, queue: &[QueueEntry]) -> Vec<QueueEntry> {
-        let arrived = self.seen_ids.as_ref().map_or_else(Vec::new, |seen| {
-            queue
-                .iter()
-                .filter(|entry| !seen.contains(&entry.id))
-                .cloned()
-                .collect()
-        });
-        self.seen_ids = Some(queue.iter().map(|entry| entry.id.clone()).collect());
+        let ids = queue.iter().map(|entry| entry.id.clone());
+        let Some(seen) = &mut self.seen_ids else {
+            self.seen_ids = Some(ids.collect());
+            return Vec::new();
+        };
+        let arrived: Vec<QueueEntry> = queue
+            .iter()
+            .filter(|entry| !seen.contains(&entry.id))
+            .cloned()
+            .collect();
+        seen.extend(ids);
         arrived
     }
 
