@@ -1,8 +1,8 @@
 //! Compact tokens for the parser of small, closed source chunks.
 
 use super::{
-    Kind, Lexeme, Scanner, TOKEN_START, Token, ascii_identifier_end, decimal_token, keyword,
-    quoted_boundary, word_boundary,
+    Kind, Lexeme, Scanner, TOKEN_START, Token, WORD_CLASS, ascii_identifier_end_slow,
+    decimal_token, keyword, quoted_boundary_slow,
 };
 use crate::Error;
 
@@ -72,19 +72,24 @@ impl DirectScanner {
     /// Complete file chunks encounter longer identifiers, comments and
     /// strings than the tiny dynamic expression path. Keep that scanner
     /// specialization out of the dynamic loader's hot code.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn next_file(&mut self, input: &[u8], token: &mut DirectToken) -> Result<(), Error> {
         self.next_mode::<true>(input, token)
     }
 
-    fn next_mode<const FILE: bool>(
+    #[inline(always)]
+    pub(crate) fn next_file_inline(
         &mut self,
         input: &[u8],
         token: &mut DirectToken,
     ) -> Result<(), Error> {
-        debug_assert!(input.len() <= u32::MAX as usize);
-        if self.next_ascii::<FILE>(input, token)? {
-            return Ok(());
-        }
+        self.next_mode::<true>(input, token)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn next_slow(&mut self, input: &[u8], token: &mut DirectToken) -> Result<(), Error> {
         let slow = &mut self.slow_token;
         self.scanner.next_closed(input, slow)?;
         let payload = match (&slow.text, slow.kind) {
@@ -101,6 +106,32 @@ impl DirectScanner {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn skip_crlf_newline(&mut self, input: &[u8], start: usize) -> Result<usize, Error> {
+        self.scanner.pos = start;
+        self.scanner.newline(input, true)?;
+        let mut rest = &input[self.scanner.pos..];
+        while let Some((b"        ", tail)) = rest.split_first_chunk::<8>() {
+            rest = tail;
+        }
+        Ok(input.len() - rest.len())
+    }
+
+    #[inline(always)]
+    fn next_mode<const FILE: bool>(
+        &mut self,
+        input: &[u8],
+        token: &mut DirectToken,
+    ) -> Result<(), Error> {
+        debug_assert!(input.len() <= u32::MAX as usize);
+        if self.next_ascii::<FILE>(input, token)? {
+            return Ok(());
+        }
+        self.next_slow(input, token)
+    }
+
+    #[inline(always)]
     fn next_ascii<const FILE: bool>(
         &mut self,
         input: &[u8],
@@ -120,13 +151,7 @@ impl DirectScanner {
                     }
                 }
                 Some(b'\n' | b'\r') => {
-                    self.scanner.pos = start;
-                    self.scanner.newline(input, true)?;
-                    let mut rest = &input[self.scanner.pos..];
-                    while let Some((b"        ", tail)) = rest.split_first_chunk::<8>() {
-                        rest = tail;
-                    }
-                    start = input.len() - rest.len();
+                    start = self.skip_crlf_newline(input, start)?;
                 }
                 Some(b'-')
                     if FILE
@@ -161,24 +186,38 @@ impl DirectScanner {
         let kind = match TOKEN_START[usize::from(c)] {
             Kind::Name => {
                 let mut kind = Kind::Name;
-                if let Some(&next) = input.get(end) {
-                    if !word_boundary(next) {
-                        end += 1 + ascii_identifier_end(&input[end + 1..]);
-                        kind = keyword(&input[start..end]);
-                    }
-                    if input.get(end).is_some_and(|&byte| byte >= 128) {
-                        return Ok(false);
-                    }
+                let limit = input.len().min(start + 16);
+                while end < limit && WORD_CLASS[usize::from(input[end])] == 1 {
+                    end += 1;
+                }
+                if end == limit
+                    && end < input.len()
+                    && WORD_CLASS[usize::from(input[end])] == 1
+                {
+                    end += 1 + ascii_identifier_end_slow(&input[end + 1..]);
+                }
+                if end < input.len() && WORD_CLASS[usize::from(input[end])] == 2 {
+                    return Ok(false);
+                }
+                if end - start >= 2 {
+                    kind = keyword(&input[start..end]);
                 }
                 payload = span(start as u32, end as u32);
                 kind
             }
             Kind::Number => {
-                let Some((value, finish)) = decimal_token(input, start, c) else {
-                    return Ok(false);
-                };
-                payload = value.to_bits();
-                end = finish;
+                if input
+                    .get(end)
+                    .is_none_or(|&b| b != 0 && b != b'.' && WORD_CLASS[usize::from(b)] == 0)
+                {
+                    payload = f64::from(c - b'0').to_bits();
+                } else {
+                    let Some((value, finish)) = decimal_token(input, start, c) else {
+                        return Ok(false);
+                    };
+                    payload = value.to_bits();
+                    end = finish;
+                }
                 Kind::Number
             }
             Kind::Byte(_) => match c {
@@ -199,7 +238,18 @@ impl DirectScanner {
                 b'-' if input.get(end) != Some(&b'-') => Kind::Minus,
                 b'\'' | b'"' if FILE => {
                     let rest = &input[end..];
-                    let width = quoted_boundary(rest, c);
+                    let mut width = 0usize;
+                    let limit = rest.len().min(16);
+                    while width < limit {
+                        let b = rest[width];
+                        if b == c || b == b'\\' || b == b'\n' || b == b'\r' {
+                            break;
+                        }
+                        width += 1;
+                    }
+                    if width == limit && limit == 16 {
+                        width += quoted_boundary_slow(&rest[16..], c);
+                    }
                     if rest.get(width) != Some(&c) {
                         return Ok(false);
                     }
@@ -209,7 +259,7 @@ impl DirectScanner {
                 }
                 b'[' if FILE && !matches!(input.get(end), Some(b'[' | b'=')) => Kind::LBracket,
                 b'.' if FILE => match input.get(end).copied() {
-                    Some(byte) if crate::locale::is_digit(byte) => return Ok(false),
+                    Some(byte) if byte.is_ascii_digit() || byte >= 128 => return Ok(false),
                     Some(b'.' | 0) if matches!(input.get(end + 1), Some(b'.' | 0)) => {
                         end += 2;
                         Kind::Dots

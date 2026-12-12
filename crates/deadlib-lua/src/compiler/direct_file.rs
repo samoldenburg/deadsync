@@ -38,6 +38,7 @@ type ParseResult<T> = Result<T, DirectError>;
 
 impl From<Error> for DirectError {
     #[cold]
+    #[inline(never)]
     fn from(error: Error) -> Self {
         if error.kind() == ErrorKind::Memory {
             debug_assert_eq!(error, Error::memory());
@@ -122,58 +123,119 @@ pub(crate) fn compile_direct_file_bound<'b>(
     if source.len() > 16 * 1024 || unsupported_constant_while(source) {
         return Ok(None);
     }
-    let mut scanner = DirectScanner::default();
-    let mut token = DirectToken::default();
-    match scanner.next_file(source, &mut token) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::Memory => return Err(error),
-        Err(_) => return Ok(None),
+    if source.len() <= 4096 {
+        emit_admitted_medium(source, name, spare, binder)
+    } else {
+        emit_admitted_large(source, name, spare, binder)
     }
-    if !matches!(
-        token.kind,
-        Kind::Local
-            | Kind::Name
-            | Kind::If
-            | Kind::While
-            | Kind::Repeat
-            | Kind::For
-            | Kind::Do
-            | Kind::Eof
-            | Kind::Return
-            | Kind::Function
-            | Kind::LParen
-    ) {
-        return Ok(None);
-    }
-    // The general compiler can share bytecode across large literal tables.
-    // Each numeric literal in those tables has its own field delimiter.
-    if token.kind == Kind::Return
-        && source.len() >= 2 * MIN_SHARED_TABLE_LITERALS
-        && source
-            .iter()
-            .filter(|&&byte| matches!(byte, b',' | b';' | b']' | b'}'))
-            .nth(MIN_SHARED_TABLE_LITERALS - 1)
-            .is_some()
-    {
-        return Ok(None);
-    }
-    emit_admitted_file(source, name, spare, scanner, token, binder)
+}
+
+static EMPTY_AST: Ast = Ast::EMPTY;
+
+struct RootScratch<'a> {
+    const_bound: &'a mut [std::mem::MaybeUninit<crate::Value>],
+    const_strings: &'a mut [std::mem::MaybeUninit<u8>],
+    const_slots: &'a mut [std::mem::MaybeUninit<u32>],
+    narrow_map: &'a mut [std::mem::MaybeUninit<u64>],
+    map_index: &'a mut [std::mem::MaybeUninit<u32>],
+    names: &'a mut [std::mem::MaybeUninit<u8>],
+    locals: &'a mut [std::mem::MaybeUninit<Local>],
+    loops: &'a mut [std::mem::MaybeUninit<(u16, boolean::List)>],
+    calls: &'a mut [std::mem::MaybeUninit<DebugCall>],
+    debug_locals: &'a mut [std::mem::MaybeUninit<DebugLocal>],
+    emission: &'a mut [std::mem::MaybeUninit<Emission>],
+    prototypes: &'a mut [std::mem::MaybeUninit<Prototype>],
+    child: Option<ChildScratch<'a>>,
 }
 
 // Admission must not reserve the large synchronous emitter stack frame.
-// Keep this boundary explicit even under LTO: a file rejected by the cheap
-// shape checks need not probe or initialize any emission scratch pages.
+// Two size-tiered wrappers keep chunks <= 4 KiB well inside L1d and avoid
+// probing unnecessary OS stack pages while sharing one hot emitter body.
 #[inline(never)]
-#[allow(unsafe_code)]
-fn emit_admitted_file<'b>(
+fn emit_admitted_medium<'b>(
     source: &[u8],
     name: ChunkName<'_>,
     spare: &mut Spare,
-    scanner: DirectScanner,
-    token: DirectToken,
-    mut binder: Option<&mut (dyn ConstantBinder + 'b)>,
+    binder: Option<&mut (dyn ConstantBinder + 'b)>,
 ) -> Result<Option<Program>, Error> {
-    let ast = Ast::default();
+    let mut const_bound = [const { std::mem::MaybeUninit::<crate::Value>::uninit() }; 64];
+    let mut const_strings = [const { std::mem::MaybeUninit::<u8>::uninit() }; 640];
+    let mut const_slots = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
+    let mut narrow_map = [const { std::mem::MaybeUninit::<u64>::uninit() }; 48];
+    let mut map_index = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
+    let mut names = [const { std::mem::MaybeUninit::<u8>::uninit() }; 320];
+    let mut locals = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
+    let mut loops = [const { std::mem::MaybeUninit::<(u16, boolean::List)>::uninit() }; 8];
+    let mut calls = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 80];
+    let mut debug_locals = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 48];
+    let mut emission = [const { std::mem::MaybeUninit::<Emission>::uninit() }; 576];
+    let mut prototypes = [const { std::mem::MaybeUninit::<Prototype>::uninit() }; 10];
+    let mut child_storage = MediumChildWorkspace::default();
+    let mut scratch = RootScratch {
+        const_bound: &mut const_bound,
+        const_strings: &mut const_strings,
+        const_slots: &mut const_slots,
+        narrow_map: &mut narrow_map,
+        map_index: &mut map_index,
+        names: &mut names,
+        locals: &mut locals,
+        loops: &mut loops,
+        calls: &mut calls,
+        debug_locals: &mut debug_locals,
+        emission: &mut emission,
+        prototypes: &mut prototypes,
+        child: Some(child_storage.as_scratch()),
+    };
+    emit_admitted_with_scratch(source, name, spare, binder, &mut scratch)
+}
+
+#[inline(never)]
+fn emit_admitted_large<'b>(
+    source: &[u8],
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    binder: Option<&mut (dyn ConstantBinder + 'b)>,
+) -> Result<Option<Program>, Error> {
+    let mut const_bound = [const { std::mem::MaybeUninit::<crate::Value>::uninit() }; 256];
+    let mut const_strings = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
+    let mut const_slots = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
+    let mut narrow_map = [const { std::mem::MaybeUninit::<u64>::uninit() }; 128];
+    let mut map_index = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
+    let mut names = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
+    let mut locals = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
+    let mut loops = [const { std::mem::MaybeUninit::<(u16, boolean::List)>::uninit() }; 16];
+    let mut calls = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 256];
+    let mut debug_locals = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 64];
+    let mut emission = [const { std::mem::MaybeUninit::<Emission>::uninit() }; 1536];
+    let mut prototypes = [const { std::mem::MaybeUninit::<Prototype>::uninit() }; 16];
+    let mut child_storage = LargeChildWorkspace::default();
+    let mut scratch = RootScratch {
+        const_bound: &mut const_bound,
+        const_strings: &mut const_strings,
+        const_slots: &mut const_slots,
+        narrow_map: &mut narrow_map,
+        map_index: &mut map_index,
+        names: &mut names,
+        locals: &mut locals,
+        loops: &mut loops,
+        calls: &mut calls,
+        debug_locals: &mut debug_locals,
+        emission: &mut emission,
+        prototypes: &mut prototypes,
+        child: Some(child_storage.as_scratch()),
+    };
+    emit_admitted_with_scratch(source, name, spare, binder, &mut scratch)
+}
+
+#[inline(never)]
+#[allow(unsafe_code)]
+fn emit_admitted_with_scratch<'b>(
+    source: &[u8],
+    name: ChunkName<'_>,
+    spare: &mut Spare,
+    mut binder: Option<&mut (dyn ConstantBinder + 'b)>,
+    scratch: &mut RootScratch<'_>,
+) -> Result<Option<Program>, Error> {
     let mut functions = std::mem::take(&mut spare.functions);
     let mut function = match functions.pop() {
         Some(function) => function,
@@ -183,25 +245,9 @@ fn emit_admitted_file<'b>(
     function.constants.retain_source(source, name);
     let mut names = std::mem::take(&mut spare.names);
     names.clear();
-    // The attached arrays outlive Frontend, including unwinding and a
-    // root parked behind a nested function. Publication detaches the
-    // root before returning reusable compiler storage to Spare.
-    let mut constant_workspace = constants::Workspace::default();
-    let mut narrow_map_workspace = [const { std::mem::MaybeUninit::<u64>::uninit() }; 128];
-    let mut map_index_workspace = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
-    let mut name_workspace = [const { std::mem::MaybeUninit::<u8>::uninit() }; 1024];
-    let mut local_workspace = [const { std::mem::MaybeUninit::<Local>::uninit() }; 48];
-    let mut loop_workspace =
-        [const { std::mem::MaybeUninit::<(u16, boolean::List)>::uninit() }; 16];
-    let mut call_workspace = [const { std::mem::MaybeUninit::<DebugCall>::uninit() }; 256];
-    let mut local_debug_workspace = [const { std::mem::MaybeUninit::<DebugLocal>::uninit() }; 64];
-    let mut emission_workspace = [const { std::mem::MaybeUninit::<Emission>::uninit() }; 1536];
-    let emission_slots = if source.len() <= 4096 { 768 } else { 1536 };
-    let mut prototype_workspace = [const { std::mem::MaybeUninit::<Prototype>::uninit() }; 16];
-    let mut child_workspace = ChildWorkspace::default();
     let mut parser = Frontend {
         compiler: Compiler {
-            ast: &ast,
+            ast: &EMPTY_AST,
             source,
             function,
             parents: std::mem::take(&mut spare.parents),
@@ -218,8 +264,8 @@ fn emit_admitted_file<'b>(
             line: 1,
             binder: binder.as_deref_mut(),
         },
-        scanner,
-        token,
+        scanner: DirectScanner::default(),
+        token: DirectToken::default(),
         condition_mode: false,
         reserved_control: None,
         negating_logical: false,
@@ -230,11 +276,12 @@ fn emit_admitted_file<'b>(
         nil_run: None,
         has_table: false,
         global_names: [ShortGlobal::default(); 16],
-        child_workspace: Some(&mut child_workspace),
+        child_workspace: scratch.child.as_mut(),
     };
-    // SAFETY: the synchronous function keeps these arrays alive even
-    // if the parser falls back in a nested function. Only the root is
-    // attached to this scratch; finished children have owned storage.
+    // SAFETY: the synchronous caller owns every slice in `scratch` and keeps
+    // them live even if the parser falls back in a nested function. Only the
+    // root (and one active child) attaches to caller scratch; finished children
+    // publish owned storage and detach before returning.
     unsafe {
         fn attach<T>(
             buffer: &mut crate::memory::AstBuffer<T>,
@@ -243,33 +290,34 @@ fn emit_admitted_file<'b>(
             if buffer.capacity() == 0 {
                 // SAFETY: the enclosing synchronous compilation owns storage.
                 unsafe {
-                    buffer.attach(
-                        std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
-                        storage.len(),
-                    );
+                    let len = storage.len();
+                    buffer.attach(std::ptr::NonNull::from(storage).cast(), len);
                 }
             }
         }
         let c = &mut parser.compiler;
-        c.function
-            .constants
-            .attach_workspace(&mut constant_workspace);
-        attach(&mut c.function.gc_narrow, &mut narrow_map_workspace);
-        c.function.gc_index.attach_empty(&mut map_index_workspace);
-        attach(&mut c.names, &mut name_workspace);
-        attach(&mut c.function.locals, &mut local_workspace);
-        attach(&mut c.function.loops, &mut loop_workspace);
-        attach(&mut c.function.debug_calls, &mut call_workspace);
-        attach(&mut c.function.debug_locals, &mut local_debug_workspace);
-        attach(
-            &mut c.function.code,
-            &mut emission_workspace[..emission_slots],
+        c.function.constants.attach_direct_workspace(
+            scratch.const_bound,
+            scratch.const_strings,
+            scratch.const_slots,
         );
-        attach(&mut c.prototypes, &mut prototype_workspace);
+        attach(&mut c.function.gc_narrow, scratch.narrow_map);
+        c.function.gc_index.attach_empty(scratch.map_index);
+        attach(&mut c.names, scratch.names);
+        attach(&mut c.function.locals, scratch.locals);
+        attach(&mut c.function.loops, scratch.loops);
+        attach(&mut c.function.debug_calls, scratch.calls);
+        attach(&mut c.function.debug_locals, scratch.debug_locals);
+        attach(&mut c.function.code, scratch.emission);
+        attach(&mut c.prototypes, scratch.prototypes);
     }
-    let emitted = match parser.emit_root() {
-        Ok(()) => true,
-        Err(DirectError::Memory) => return Err(Error::memory()),
+    let outcome: Result<Option<(u32, Box<[u8]>)>, Error> = match parser.emit_root() {
+        Ok(()) => match parser.publish(&mut spare.code) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(DirectError::Memory) => Err(Error::memory()),
+            Err(DirectError::Fallback) => Ok(None),
+        },
+        Err(DirectError::Memory) => Err(Error::memory()),
         Err(DirectError::Fallback) => {
             #[cfg(test)]
             eprintln!(
@@ -284,28 +332,23 @@ fn emit_admitted_file<'b>(
                         .min(48)]
                 )
             );
-            false
+            Ok(None)
         }
     };
-    let entry = if emitted {
-        match parser.publish(&mut spare.code) {
-            Ok(entry) => Some(entry),
-            Err(DirectError::Memory) => return Err(Error::memory()),
-            Err(DirectError::Fallback) => None,
-        }
-    } else {
-        None
-    };
-    let mut compiler = parser.compiler;
-    if entry.is_none() && !compiler.parents.is_empty() {
-        // A failed parse may still be in a child. The parked root is
-        // the only function with borrowed storage, and is the one
-        // returned as the next compiler's root after clearing it.
-        compiler.function = compiler.parents.remove(0);
-        compiler.parents.clear();
-    }
-    if entry.is_none() {
-        compiler.function.reset();
+    let compiler = parser.compiler;
+    drop(parser.scanner);
+    finish_direct_file(compiler, spare, outcome, name)
+}
+
+#[inline(never)]
+fn finish_direct_file(
+    mut compiler: Compiler<'_, '_>,
+    spare: &mut Spare,
+    outcome: Result<Option<(u32, Box<[u8]>)>, Error>,
+    name: ChunkName<'_>,
+) -> Result<Option<Program>, Error> {
+    if !matches!(outcome, Ok(Some(_))) {
+        recover_failed_compiler(&mut compiler);
     }
     compiler.function.code.detach();
     compiler.function.constants.detach_workspace();
@@ -319,16 +362,17 @@ fn emit_admitted_file<'b>(
     compiler.names.detach();
     // Reuse the original sibling pool, rather than appending a new
     // collection of child buffers on every complete file load.
-    compiler.spare.try_push(compiler.function)?;
+    let pushed = compiler.spare.try_push(compiler.function);
     spare.functions = compiler.spare;
     debug_assert!(compiler.parents.is_empty());
     spare.parents = compiler.parents;
     spare.names = compiler.names;
-    let Some((entry, name_storage)) = entry else {
+    pushed?;
+    let Some((entry, name_storage)) = outcome? else {
         return Ok(None);
     };
     let program = Program::try_new_reusing_name(
-        compiler.prototypes.try_into_owned()?,
+        std::mem::take(&mut compiler.prototypes).try_into_owned()?,
         entry,
         name,
         name_storage,
@@ -339,6 +383,19 @@ fn emit_admitted_file<'b>(
         program.verify()
     );
     Ok(Some(program))
+}
+
+#[cold]
+#[inline(never)]
+fn recover_failed_compiler(compiler: &mut Compiler<'_, '_>) {
+    if !compiler.parents.is_empty() {
+        // A failed parse may still be in a child. The parked root is
+        // the only function with borrowed storage, and is the one
+        // returned as the next compiler's root after clearing it.
+        compiler.function = compiler.parents.remove(0);
+        compiler.parents.clear();
+    }
+    compiler.function.reset();
 }
 
 #[derive(Clone, Copy)]
@@ -390,7 +447,7 @@ struct ShortGlobal {
     one_based: u32,
 }
 
-struct Frontend<'a, 'b> {
+struct Frontend<'a, 'b, 'c> {
     compiler: Compiler<'a, 'b>,
     scanner: DirectScanner,
     token: DirectToken,
@@ -404,14 +461,74 @@ struct Frontend<'a, 'b> {
     nil_run: Option<(usize, u8, u8)>,
     has_table: bool,
     global_names: [ShortGlobal; 16],
-    child_workspace: Option<&'a mut ChildWorkspace>,
+    child_workspace: Option<&'a mut ChildScratch<'c>>,
 }
 
 // The complete-file caller lends this workspace to one active child, then
 // detaches it after publication. Nested functions use their ordinary owned
 // buffers. The caller's arrays outlive every parked compiler function.
-struct ChildWorkspace {
-    constants: constants::Workspace,
+struct ChildScratch<'a> {
+    const_bound: &'a mut [std::mem::MaybeUninit<crate::Value>],
+    const_strings: &'a mut [std::mem::MaybeUninit<u8>],
+    const_slots: &'a mut [std::mem::MaybeUninit<u32>],
+    maps: &'a mut [std::mem::MaybeUninit<u64>],
+    index: &'a mut [std::mem::MaybeUninit<u32>],
+    locals: &'a mut [std::mem::MaybeUninit<Local>],
+    loops: &'a mut [std::mem::MaybeUninit<(u16, boolean::List)>],
+    calls: &'a mut [std::mem::MaybeUninit<DebugCall>],
+    debug_locals: &'a mut [std::mem::MaybeUninit<DebugLocal>],
+    code: &'a mut [std::mem::MaybeUninit<Emission>],
+}
+
+struct MediumChildWorkspace {
+    const_bound: [std::mem::MaybeUninit<crate::Value>; 16],
+    const_strings: [std::mem::MaybeUninit<u8>; 128],
+    const_slots: [std::mem::MaybeUninit<u32>; 32],
+    maps: [std::mem::MaybeUninit<u64>; 16],
+    index: [std::mem::MaybeUninit<u32>; 32],
+    locals: [std::mem::MaybeUninit<Local>; 20],
+    loops: [std::mem::MaybeUninit<(u16, boolean::List)>; 4],
+    calls: [std::mem::MaybeUninit<DebugCall>; 12],
+    debug_locals: [std::mem::MaybeUninit<DebugLocal>; 20],
+    code: [std::mem::MaybeUninit<Emission>; 64],
+}
+impl Default for MediumChildWorkspace {
+    fn default() -> Self {
+        Self {
+            const_bound: [const { std::mem::MaybeUninit::uninit() }; 16],
+            const_strings: [const { std::mem::MaybeUninit::uninit() }; 128],
+            const_slots: [const { std::mem::MaybeUninit::uninit() }; 32],
+            maps: [const { std::mem::MaybeUninit::uninit() }; 16],
+            index: [const { std::mem::MaybeUninit::uninit() }; 32],
+            locals: [const { std::mem::MaybeUninit::uninit() }; 20],
+            loops: [const { std::mem::MaybeUninit::uninit() }; 4],
+            calls: [const { std::mem::MaybeUninit::uninit() }; 12],
+            debug_locals: [const { std::mem::MaybeUninit::uninit() }; 20],
+            code: [const { std::mem::MaybeUninit::uninit() }; 64],
+        }
+    }
+}
+impl MediumChildWorkspace {
+    fn as_scratch(&mut self) -> ChildScratch<'_> {
+        ChildScratch {
+            const_bound: &mut self.const_bound,
+            const_strings: &mut self.const_strings,
+            const_slots: &mut self.const_slots,
+            maps: &mut self.maps,
+            index: &mut self.index,
+            locals: &mut self.locals,
+            loops: &mut self.loops,
+            calls: &mut self.calls,
+            debug_locals: &mut self.debug_locals,
+            code: &mut self.code,
+        }
+    }
+}
+
+struct LargeChildWorkspace {
+    const_bound: [std::mem::MaybeUninit<crate::Value>; 256],
+    const_strings: [std::mem::MaybeUninit<u8>; 1024],
+    const_slots: [std::mem::MaybeUninit<u32>; 256],
     maps: [std::mem::MaybeUninit<u64>; 32],
     index: [std::mem::MaybeUninit<u32>; 64],
     locals: [std::mem::MaybeUninit<Local>; 24],
@@ -420,10 +537,12 @@ struct ChildWorkspace {
     debug_locals: [std::mem::MaybeUninit<DebugLocal>; 32],
     code: [std::mem::MaybeUninit<Emission>; 192],
 }
-impl Default for ChildWorkspace {
+impl Default for LargeChildWorkspace {
     fn default() -> Self {
         Self {
-            constants: constants::Workspace::default(),
+            const_bound: [const { std::mem::MaybeUninit::uninit() }; 256],
+            const_strings: [const { std::mem::MaybeUninit::uninit() }; 1024],
+            const_slots: [const { std::mem::MaybeUninit::uninit() }; 256],
             maps: [const { std::mem::MaybeUninit::uninit() }; 32],
             index: [const { std::mem::MaybeUninit::uninit() }; 64],
             locals: [const { std::mem::MaybeUninit::uninit() }; 24],
@@ -434,7 +553,24 @@ impl Default for ChildWorkspace {
         }
     }
 }
-impl ChildWorkspace {
+impl LargeChildWorkspace {
+    fn as_scratch(&mut self) -> ChildScratch<'_> {
+        ChildScratch {
+            const_bound: &mut self.const_bound,
+            const_strings: &mut self.const_strings,
+            const_slots: &mut self.const_slots,
+            maps: &mut self.maps,
+            index: &mut self.index,
+            locals: &mut self.locals,
+            loops: &mut self.loops,
+            calls: &mut self.calls,
+            debug_locals: &mut self.debug_locals,
+            code: &mut self.code,
+        }
+    }
+}
+
+impl ChildScratch<'_> {
     /// The caller must keep this workspace live and unreleased until the
     /// function is reset/detached or dropped, including fallback/unwinding.
     #[allow(unsafe_code)]
@@ -446,23 +582,25 @@ impl ChildWorkspace {
             if buffer.capacity() == 0 {
                 // SAFETY: the synchronous caller owns the workspace.
                 unsafe {
-                    buffer.attach(
-                        std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
-                        storage.len(),
-                    );
+                    let len = storage.len();
+                    buffer.attach(std::ptr::NonNull::from(storage).cast(), len);
                 }
             }
         }
         // SAFETY: all buffers use disjoint arrays held by the caller.
         unsafe {
-            f.constants.attach_workspace(&mut self.constants);
-            attach(&mut f.gc_narrow, &mut self.maps);
-            f.gc_index.attach_empty(&mut self.index);
-            attach(&mut f.locals, &mut self.locals);
-            attach(&mut f.loops, &mut self.loops);
-            attach(&mut f.debug_calls, &mut self.calls);
-            attach(&mut f.debug_locals, &mut self.debug_locals);
-            attach(&mut f.code, &mut self.code);
+            f.constants.attach_direct_workspace(
+                self.const_bound,
+                self.const_strings,
+                self.const_slots,
+            );
+            attach(&mut f.gc_narrow, self.maps);
+            f.gc_index.attach_empty(self.index);
+            attach(&mut f.locals, self.locals);
+            attach(&mut f.loops, self.loops);
+            attach(&mut f.debug_calls, self.calls);
+            attach(&mut f.debug_locals, self.debug_locals);
+            attach(&mut f.code, self.code);
         }
     }
     fn detach(f: &mut Function) {
@@ -478,8 +616,38 @@ impl ChildWorkspace {
     }
 }
 
-impl Frontend<'_, '_> {
+impl Frontend<'_, '_, '_> {
     fn emit_root(&mut self) -> ParseResult<()> {
+        self.advance()?;
+        if !matches!(
+            self.token.kind,
+            Kind::Local
+                | Kind::Name
+                | Kind::If
+                | Kind::While
+                | Kind::Repeat
+                | Kind::For
+                | Kind::Do
+                | Kind::Eof
+                | Kind::Return
+                | Kind::Function
+                | Kind::LParen
+        ) {
+            return Err(DirectError::Fallback);
+        }
+        // The general compiler can share bytecode across large literal tables.
+        // Each numeric literal in those tables has its own field delimiter.
+        let source = self.compiler.source;
+        if self.token.kind == Kind::Return
+            && source.len() >= 2 * MIN_SHARED_TABLE_LITERALS
+            && source
+                .iter()
+                .filter(|&&byte| matches!(byte, b',' | b';' | b']' | b'}'))
+                .nth(MIN_SHARED_TABLE_LITERALS - 1)
+                .is_some()
+        {
+            return Err(DirectError::Fallback);
+        }
         self.block(0)?;
         let function = &self.compiler.function;
         if self.token.kind != Kind::Eof
@@ -511,11 +679,12 @@ impl Frontend<'_, '_> {
         Ok(register)
     }
 
+    #[inline(never)]
     fn advance(&mut self) -> ParseResult<()> {
         self.previous_line = self.token.end_line;
         Ok(self
             .scanner
-            .next_file(self.compiler.source, &mut self.token)?)
+            .next_file_inline(self.compiler.source, &mut self.token)?)
     }
 
     fn take(&mut self, kind: Kind) -> ParseResult<bool> {
@@ -574,7 +743,7 @@ impl Frontend<'_, '_> {
         {
             return Ok(Value::Upvalue(up));
         }
-        let index = c.string_constant(spelling)?;
+        let index = c.direct_string_constant(spelling)?;
         if let Some(slot) = cache_slot
             && let Some(one_based) = index.checked_add(1)
         {
@@ -628,7 +797,6 @@ impl Frontend<'_, '_> {
                 c.emit_direct(Op::GetUpvalue, dst, 0, u32::from(index))?;
             }
             Value::Comparison(reg, negate) => {
-                c.line = self.previous_line;
                 c.emit_direct(Op::Bool, dst, u16::from(reg), u32::from(negate))?;
             }
             Value::Not(reg, line) => {
@@ -942,7 +1110,8 @@ impl Frontend<'_, '_> {
             self.compiler
                 .emit_direct(Op::Move, receiver, u16::from(dst), 0)?;
             let key = self.compiler.alloc(1)?;
-            self.compiler.load_string(key, name.expect("method name"))?;
+            self.compiler
+                .load_direct_string(key, name.expect("method name"))?;
             self.compiler.function.debug_hidden[usize::from(key) / 64] |= 1u64 << (key % 64);
             self.compiler
                 .emit_direct(Op::GetTable, dst, u16::from(receiver), u32::from(key))?;
@@ -958,7 +1127,7 @@ impl Frontend<'_, '_> {
             let text = self.scanner.take_text(self.token);
             self.advance()?;
             self.compiler.line = self.previous_line;
-            self.compiler.load_string(arg, &text)?;
+            self.compiler.load_direct_string(arg, &text)?;
             argc = 1;
         } else {
             self.expect(Kind::LParen)?;
@@ -1065,6 +1234,7 @@ impl Frontend<'_, '_> {
         let mut value = self.lookup(&name)?;
         self.compiler.line = line;
         let mut unnamed_index = false;
+        let mut indexed = false;
         while matches!(self.token.kind, Kind::Dot | Kind::LBracket) {
             let table = match value {
                 Value::Local(reg) => reg,
@@ -1077,7 +1247,7 @@ impl Frontend<'_, '_> {
             let operand = if self.take(Kind::Dot)? {
                 name = self.name()?;
                 unnamed_index = false;
-                RK + self.compiler.string_constant(&name)?
+                RK + self.compiler.direct_string_constant(&name)?
             } else {
                 unnamed_index = true;
                 let temp = if table == dst { self.alloc()? } else { dst };
@@ -1088,6 +1258,7 @@ impl Frontend<'_, '_> {
                 .emit_direct(Op::GetTable, dst, u16::from(table), operand)?;
             self.compiler.reset(saved);
             value = Value::Register(dst);
+            indexed = true;
         }
         if self.take(Kind::Colon)? {
             let method = self.name()?;
@@ -1103,6 +1274,15 @@ impl Frontend<'_, '_> {
             let value = self.call(&name, value, dst, 1, depth, false)?;
             return self.file_suffix(value, dst, depth);
         }
+        if indexed
+            && self.token.end_line != self.previous_line
+            && (matches!(
+                self.token.kind,
+                Kind::Comma | Kind::Semi | Kind::RParen | Kind::RBrace
+            ) || binary(self.token.kind).is_some())
+        {
+            return Err(DirectError::Fallback);
+        }
         Ok(value)
     }
 
@@ -1115,15 +1295,18 @@ impl Frontend<'_, '_> {
 
     // A parenthesized value or the result of a call is a new prefix value.
     // Keep the call name unknown except for any subsequent named field.
+    #[inline(never)]
     fn file_suffix(&mut self, mut value: Value, dst: u8, depth: u8) -> ParseResult<Value> {
         let mut field = None;
         let mut unnamed_index = false;
+        let mut ended_indexed = false;
         while self.has_file_suffix() {
             if self.take(Kind::Colon)? {
                 let method = self.name()?;
                 value = self.call(&method, value, dst, 1, depth, true)?;
                 field = None;
                 unnamed_index = false;
+                ended_indexed = false;
             } else if matches!(self.token.kind, Kind::Dot | Kind::LBracket) {
                 let table = match value {
                     Value::Local(reg) => reg,
@@ -1135,7 +1318,7 @@ impl Frontend<'_, '_> {
                 let saved = self.compiler.function.next;
                 let operand = if self.take(Kind::Dot)? {
                     let name = self.name()?;
-                    let operand = RK + self.compiler.string_constant(&name)?;
+                    let operand = RK + self.compiler.direct_string_constant(&name)?;
                     field = Some(name);
                     unnamed_index = false;
                     operand
@@ -1150,13 +1333,24 @@ impl Frontend<'_, '_> {
                     .emit_direct(Op::GetTable, dst, u16::from(table), operand)?;
                 self.compiler.reset(saved);
                 value = Value::Register(dst);
+                ended_indexed = true;
             } else {
                 if unnamed_index {
                     return Err(DirectError::Fallback);
                 }
                 value = self.call_with_hint(field.as_ref(), value, dst, 1, depth, false)?;
                 field = None;
+                ended_indexed = false;
             }
+        }
+        if ended_indexed
+            && self.token.end_line != self.previous_line
+            && (matches!(
+                self.token.kind,
+                Kind::Comma | Kind::Semi | Kind::RParen | Kind::RBrace
+            ) || binary(self.token.kind).is_some())
+        {
+            return Err(DirectError::Fallback);
         }
         Ok(value)
     }
@@ -1484,7 +1678,7 @@ impl Frontend<'_, '_> {
                     return Err(DirectError::Fallback);
                 }
                 let text = self.scanner.take_text(self.token);
-                self.compiler.string_constant(&text)?
+                self.compiler.direct_string_constant(&text)?
             }
             _ => return Err(DirectError::Fallback),
         };
@@ -1537,6 +1731,56 @@ impl Frontend<'_, '_> {
         Ok(left)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn concat_tail(
+        &mut self,
+        left: &mut Expression,
+        dst: u8,
+        right_power: u8,
+        depth: u8,
+        op_line: u32,
+    ) -> ParseResult<Option<(u8, u8, Op)>> {
+        // Both operands are copied into consecutive temporaries.
+        // This is not an RK arithmetic instruction: metamethods
+        // can observe every operand's evaluation order.
+        self.compiler.line = op_line;
+        self.write(*left, dst)?;
+        let saved = self.compiler.function.next;
+        let right = self.alloc()?;
+        let operator = self.expression_into(right, right_power, depth + 1, left)?;
+        let chain = left.concat && left.yes.is_empty() && left.no.is_empty();
+        self.compiler.line = self.previous_line;
+        self.write(*left, right)?;
+        let c = &mut self.compiler;
+        if chain
+            && let Some(tail) = c.function.code.last().copied()
+            && (tail.op == Op::ConcatRange
+                || (tail.op == Op::Concat && tail.c == u32::from(tail.b) + 1))
+            && tail.a == right
+            && tail.b == u16::from(dst) + 1
+        {
+            let pc = c.function.code.len() - 1;
+            c.function.code[pc].instruction = Instruction {
+                op: Op::ConcatRange,
+                a: dst,
+                b: u16::from(dst),
+                c: tail.c,
+            };
+            c.live_register(u16::from(dst));
+            let after = c.live_map()?;
+            c.function.set_after_map(pc, after)?;
+            c.function.set_code_line(pc, c.line)?;
+            c.debug_line(c.line)?;
+        } else {
+            c.emit_direct(Op::Concat, dst, u16::from(dst), u32::from(right))?;
+        }
+        c.reset(saved);
+        *left = Value::Register(dst).into();
+        left.concat = true;
+        Ok(operator)
+    }
+
     fn expression_tail_into(
         &mut self,
         left: &mut Expression,
@@ -1551,48 +1795,13 @@ impl Frontend<'_, '_> {
             }
             let kind = self.token.kind;
             let op_line = self.token.line;
-            if kind == Kind::Concat && (op_line != self.previous_line) {
+            let prev_line = self.previous_line;
+            if kind == Kind::Concat && (op_line != prev_line) {
                 return Err(DirectError::Fallback);
             }
             self.advance()?;
             if op == Op::Concat {
-                // Both operands are copied into consecutive temporaries.
-                // This is not an RK arithmetic instruction: metamethods
-                // can observe every operand's evaluation order.
-                self.compiler.line = op_line;
-                self.write(*left, dst)?;
-                let saved = self.compiler.function.next;
-                let right = self.alloc()?;
-                operator = self.expression_into(right, right_power, depth + 1, left)?;
-                let chain = left.concat && left.yes.is_empty() && left.no.is_empty();
-                self.compiler.line = self.previous_line;
-                self.write(*left, right)?;
-                let c = &mut self.compiler;
-                if chain
-                    && let Some(tail) = c.function.code.last().copied()
-                    && (tail.op == Op::ConcatRange
-                        || (tail.op == Op::Concat && tail.c == u32::from(tail.b) + 1))
-                    && tail.a == right
-                    && tail.b == u16::from(dst) + 1
-                {
-                    let pc = c.function.code.len() - 1;
-                    c.function.code[pc].instruction = Instruction {
-                        op: Op::ConcatRange,
-                        a: dst,
-                        b: u16::from(dst),
-                        c: tail.c,
-                    };
-                    c.live_register(u16::from(dst));
-                    let after = c.live_map()?;
-                    c.function.set_after_map(pc, after)?;
-                    c.function.set_code_line(pc, c.line)?;
-                    c.debug_line(c.line)?;
-                } else {
-                    c.emit_direct(Op::Concat, dst, u16::from(dst), u32::from(right))?;
-                }
-                c.reset(saved);
-                *left = Value::Register(dst).into();
-                left.concat = true;
+                operator = self.concat_tail(left, dst, right_power, depth, op_line)?;
                 continue;
             }
             if matches!(
@@ -1643,6 +1852,9 @@ impl Frontend<'_, '_> {
                 continue;
             } else if matches!(op, Op::JumpFalse | Op::JumpTrue) {
                 if !self.condition_mode {
+                    if op_line != prev_line {
+                        return Err(DirectError::Fallback);
+                    }
                     // Logical expressions used as values preserve the
                     // materialized left value. Statement conditions use
                     // the direct predicate edge path below instead.
@@ -1668,6 +1880,14 @@ impl Frontend<'_, '_> {
                     self.compiler.function.debug_hidden[usize::from(dst) / 64] |=
                         1u64 << (dst % 64);
                     operator = self.expression_into(dst, right_power, depth + 1, left)?;
+                    if self.token.end_line != self.previous_line
+                        && matches!(
+                            self.token.kind,
+                            Kind::Comma | Kind::Semi | Kind::RParen | Kind::RBrace
+                        )
+                    {
+                        return Err(DirectError::Fallback);
+                    }
                     self.compiler.line = self.previous_line;
                     self.write(*left, dst)?;
                     self.compiler.patch(done);
@@ -1743,14 +1963,7 @@ impl Frontend<'_, '_> {
                     false
                 }
                 Kind::LParen => {
-                    let saved = self.compiler.function.next;
-                    let dst = self.alloc()?;
-                    let mut value = Value::Register(dst).into();
-                    self.primary_into(dst, depth, &mut value)?;
-                    if !value.yes.is_empty() || !value.no.is_empty() {
-                        return Err(DirectError::Fallback);
-                    }
-                    self.discard_call_result(value.value, saved)?;
+                    self.lparen_statement(depth)?;
                     false
                 }
                 Kind::Function => {
@@ -1774,9 +1987,7 @@ impl Frontend<'_, '_> {
                     false
                 }
                 Kind::Do => {
-                    self.advance()?;
-                    self.scoped_block(depth)?;
-                    self.expect(Kind::End)?;
+                    self.do_statement(depth)?;
                     false
                 }
                 Kind::Return => {
@@ -1784,25 +1995,7 @@ impl Frontend<'_, '_> {
                     true
                 }
                 Kind::Break => {
-                    if self.compiler.function.loops.is_empty() {
-                        return Err(DirectError::Fallback);
-                    }
-                    self.advance()?;
-                    self.compiler.line = self.previous_line;
-                    let saved = self.compiler.function.loops.last().unwrap().0;
-                    if self
-                        .compiler
-                        .function
-                        .locals
-                        .iter()
-                        .any(|l| u16::from(l.reg) >= saved && l.captured)
-                    {
-                        self.compiler.close(saved)?;
-                        self.compiler.debug_line(self.compiler.line)?;
-                    }
-                    let exits = self.source_jump()?;
-                    let f = &mut *self.compiler.function;
-                    f.loops.last_mut().unwrap().1.join(&mut f.code, exits);
+                    self.break_statement()?;
                     true
                 }
                 _ => return Err(DirectError::Fallback),
@@ -1891,19 +2084,71 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn lparen_statement(&mut self, depth: u8) -> ParseResult<()> {
+        let saved = self.compiler.function.next;
+        let dst = self.alloc()?;
+        let mut value = Value::Register(dst).into();
+        self.primary_into(dst, depth, &mut value)?;
+        if !value.yes.is_empty() || !value.no.is_empty() {
+            return Err(DirectError::Fallback);
+        }
+        self.discard_call_result(value.value, saved)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn do_statement(&mut self, depth: u8) -> ParseResult<()> {
+        self.advance()?;
+        self.scoped_block(depth)?;
+        self.expect(Kind::End)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn break_statement(&mut self) -> ParseResult<()> {
+        if self.compiler.function.loops.is_empty() {
+            return Err(DirectError::Fallback);
+        }
+        self.advance()?;
+        self.compiler.line = self.previous_line;
+        let saved = self.compiler.function.loops.last().unwrap().0;
+        if self
+            .compiler
+            .function
+            .locals
+            .iter()
+            .any(|l| u16::from(l.reg) >= saved && l.captured)
+        {
+            self.compiler.close(saved)?;
+            self.compiler.debug_line(self.compiler.line)?;
+        }
+        let exits = self.source_jump()?;
+        let f = &mut *self.compiler.function;
+        f.loops.last_mut().unwrap().1.join(&mut f.code, exits);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn local_function_statement(&mut self, depth: u8) -> ParseResult<()> {
+        let name = self.name()?;
+        let line = self.token.end_line;
+        let register = self.alloc()?;
+        self.compiler
+            .bind(name.bytes(self.compiler.source), register)?;
+        self.function_body(register, depth, line, false)?;
+        let function = &mut *self.compiler.function;
+        let debug = function.locals.last().expect("bound local function").debug;
+        function.debug_locals[debug].start = function.code.len() as u32;
+        Ok(())
+    }
+
     fn local(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         if self.take(Kind::Function)? {
-            let name = self.name()?;
-            let line = self.token.end_line;
-            let register = self.alloc()?;
-            self.compiler
-                .bind(name.bytes(self.compiler.source), register)?;
-            self.function_body(register, depth, line, false)?;
-            let function = &mut *self.compiler.function;
-            let debug = function.locals.last().expect("bound local function").debug;
-            function.debug_locals[debug].start = function.code.len() as u32;
-            return Ok(());
+            return self.local_function_statement(depth);
         }
         let name = self.name()?;
         if self.token.kind == Kind::Comma {
@@ -1923,6 +2168,7 @@ impl Frontend<'_, '_> {
         Ok(self.compiler.bind(name.bytes(self.compiler.source), dst)?)
     }
 
+    #[inline(never)]
     fn global_function(&mut self, depth: u8) -> ParseResult<()> {
         let line = self.token.line;
         self.advance()?;
@@ -1942,7 +2188,7 @@ impl Frontend<'_, '_> {
                 self.expect(Kind::Dot)?;
             }
             let name = self.name()?;
-            let key = (RK + self.compiler.string_constant(&name)?) as u16;
+            let key = (RK + self.compiler.direct_string_constant(&name)?) as u16;
             let register = self.alloc()?;
             self.function_body(register, depth, line, method)?;
             self.compiler.line = line;
@@ -2045,7 +2291,7 @@ impl Frontend<'_, '_> {
         self.compiler.emit_direct(Op::Return, 0, 0, 0)?;
         let child = self.compiler.finish()?;
         if workspace.is_some() {
-            ChildWorkspace::detach(&mut self.compiler.function);
+            ChildScratch::detach(&mut self.compiler.function);
             self.child_workspace = workspace;
         }
         let parent = self.compiler.parents.pop().expect("direct function parent");
@@ -2066,6 +2312,7 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn local_list(&mut self, first: Lexeme, depth: u8) -> ParseResult<()> {
         let mut names = [const { None }; MAX_LOCAL_NAMES];
         names[0] = Some(first);
@@ -2129,7 +2376,7 @@ impl Frontend<'_, '_> {
         let mut field = None;
         let key = if self.take(Kind::Dot)? {
             let name = self.name()?;
-            let key = (RK + self.compiler.string_constant(&name)?) as u16;
+            let key = (RK + self.compiler.direct_string_constant(&name)?) as u16;
             field = Some(name);
             key
         } else {
@@ -2147,6 +2394,7 @@ impl Frontend<'_, '_> {
         Ok((key, field))
     }
 
+    #[inline(never)]
     fn indexed_assignment(&mut self, target: Value, depth: u8) -> ParseResult<()> {
         let saved = self.compiler.function.next;
         let (table, key, field) = self.index_target(target, depth)?;
@@ -2213,11 +2461,12 @@ impl Frontend<'_, '_> {
             let dst = self.alloc()?;
             let value = self.expression(dst, 0, depth)?;
             seen += 1;
-            self.compiler.line = self.previous_line;
             if self.take(Kind::Comma)? {
+                self.compiler.line = self.previous_line;
                 self.write(value, dst)?;
                 continue;
             }
+            self.compiler.line = self.previous_line;
             let remaining = wanted.saturating_sub(seen);
             if seen > wanted {
                 // Additional expressions are evaluated in source order. A
@@ -2306,6 +2555,7 @@ impl Frontend<'_, '_> {
         )
     }
 
+    #[inline(never)]
     fn assign_targets(&mut self, first: Target, saved: u16, depth: u8) -> ParseResult<()> {
         let mut targets = [Target::Local(0); MAX_LOCAL_NAMES];
         targets[0] = first;
@@ -2554,6 +2804,7 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn while_statement(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         let head = self.compiler.function.code.len() as u32;
@@ -2593,6 +2844,7 @@ impl Frontend<'_, '_> {
         value
     }
 
+    #[inline(never)]
     fn numeric_for_statement(&mut self, depth: u8) -> ParseResult<()> {
         let line = self.token.line;
         self.advance()?;
@@ -2656,6 +2908,8 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn generic_for_statement(&mut self, first: Lexeme, depth: u8) -> ParseResult<()> {
         let mut names = [const { None }; MAX_LOCAL_NAMES];
         names[0] = Some(first);
@@ -2737,6 +2991,8 @@ impl Frontend<'_, '_> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn repeat_statement(&mut self, depth: u8) -> ParseResult<()> {
         self.advance()?;
         let f = &mut *self.compiler.function;

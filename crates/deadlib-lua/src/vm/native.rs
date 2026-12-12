@@ -47,6 +47,25 @@ impl Vm {
         }
         self.start_lua_call(call, count, wanted, tail)
     }
+    #[cold]
+    #[inline(never)]
+    fn resolve_call_metafield(
+        &mut self,
+        call: usize,
+        count: &mut usize,
+        target: Value,
+    ) -> Result<Value, Error> {
+        let handler = self.metafield(target, Meta::Call);
+        if !matches!(handler, Value::Function(_) | Value::Native(_)) {
+            return Err(self.type_error(target, "call", Some(call)));
+        }
+        self.resize_registers(self.registers.len().max(call + *count + 2));
+        self.registers.copy_within(call..call + *count + 1, call + 1);
+        self.registers[call] = handler;
+        *count += 1;
+        Ok(handler)
+    }
+
     pub(super) fn start_lua_call(
         &mut self,
         call: usize,
@@ -56,17 +75,7 @@ impl Vm {
     ) -> Result<Option<usize>, Error> {
         let callee = match self.registers[call] {
             callable @ (Value::Function(_) | Value::Native(_)) => callable,
-            target => {
-                let handler = self.metafield(target, Meta::Call);
-                if !matches!(handler, Value::Function(_) | Value::Native(_)) {
-                    return Err(self.type_error(target, "call", Some(call)));
-                }
-                self.resize_registers(self.registers.len().max(call + count + 2));
-                self.registers.copy_within(call..call + count + 1, call + 1);
-                self.registers[call] = handler;
-                count += 1;
-                handler
-            }
+            target => self.resolve_call_metafield(call, &mut count, target)?,
         };
         match callee {
             Value::Function(id) => {
@@ -89,6 +98,8 @@ impl Vm {
                 let actual = match id {
                     0
                     | 2..=5
+                    | 7
+                    | PCALL
                     | 55..=57
                     | GET_META
                     | DEBUG_GET_META
@@ -100,7 +111,6 @@ impl Vm {
                     6 if count >= 3 && matches!(self.registers[call + 2], Value::Number(_)) => {
                         self.try_fast_native(id, call, count)
                     }
-                    7 => self.try_fast_select(call, count),
                     32..=41 | 43 | 44 | 46..=51 | 53 | 54 => self.try_fast_math(id, call, count),
                     42 | 45 | 52 => self.try_fast_binary_math(id, call, count),
                     strings::STR_LEN | strings::STR_BYTE => self.try_fast_string(id, call, count),
@@ -120,6 +130,19 @@ impl Vm {
                 };
                 if let Some(actual) = actual {
                     return Ok(Some(actual));
+                }
+                #[cfg(unix)]
+                if matches!(id, DO_FILE | LOAD_FILE)
+                    && count >= 1
+                    && matches!(self.registers[call + 1], Value::String(_))
+                    && self.hooks.mask == 0
+                    && self.budget.is_none()
+                    && self.loads.is_empty()
+                    && self.scheduled_native(id) == 0
+                    && let Some(outcome) =
+                        self.try_direct_file_call(id, call, count, wanted, tail)?
+                {
+                    return Ok(outcome);
                 }
                 if matches!(
                     id,
@@ -284,12 +307,20 @@ impl Vm {
         let frame = self.frames[index];
         let kind = self.body_kind(index, frame.function());
         self.set_thread_native_bias(self.thread, frame.c_level_bias);
-        self.close_upvalues(frame.base);
-        self.discard_finalizers(index + 1);
+        if !self.open_upvalues.is_empty() {
+            self.close_upvalues(frame.base);
+        }
+        if self.hooks.finalizers != 0 {
+            self.discard_finalizers(index + 1);
+        }
         self.frames.truncate(index + 1);
         self.restore_calls();
-        self.trim_substitutions();
-        self.trim_sorts();
+        if !self.substitutions.is_empty() {
+            self.trim_substitutions();
+        }
+        if !self.sorts.is_empty() {
+            self.trim_sorts();
+        }
         let base = if matches!(kind, FrameKind::Native(LOAD_READER)) {
             frame.base + 3
         } else {
@@ -313,9 +344,15 @@ impl Vm {
         if matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL)) {
             self.frames[index].vararg_count = 0;
         }
-        self.trim_loads();
-        self.trim_tracebacks();
-        self.trim_hooks();
+        if !self.loads.is_empty() {
+            self.trim_loads();
+        }
+        if !self.tracebacks.is_empty() {
+            self.trim_tracebacks();
+        }
+        if self.hooks.needs_trim() {
+            self.trim_hooks();
+        }
         self.top = base + 2;
     }
     pub(super) fn catch_error(&mut self, original: &Error) -> Result<bool, Error> {
@@ -553,6 +590,10 @@ impl Vm {
             LOAD_READER => self.load_step(frame),
             strings::STR_DUMP => self.dump_step(frame),
             os::TIME => self.time_step(frame),
+            DO_FILE if frame.pc == 4 => {
+                let base = frame.base + frame.argc();
+                self.return_frame(frame, base, self.top - base)
+            }
             LOAD_FILE | DO_FILE => self.file_load_step(id, frame),
             CONT_FILE => self.file_load_step(LOAD_FILE, frame),
             id if package::contains(id) => self.package_step(id, frame),
@@ -659,6 +700,7 @@ impl Vm {
             }
         }
     }
+    #[inline(never)]
     fn default_string(&mut self, value: Value) -> Result<Value, Error> {
         match value {
             Value::String(_) => Ok(value),
@@ -684,6 +726,7 @@ impl Vm {
             }
         }
     }
+    #[inline(never)]
     fn print_step(&mut self, frame: Frame) -> Result<Option<usize>, Error> {
         let base = frame.base;
         let index = self.frames.len() - 1;
@@ -848,6 +891,7 @@ impl Vm {
     }
 }
 impl Vm {
+    #[inline(never)]
     pub(super) fn native(&mut self, id: u64, base: usize, count: usize) -> Result<usize, Error> {
         let closure = self.builtin_closure(id);
         let id = if id >= strings::ITERATOR_FIRST {

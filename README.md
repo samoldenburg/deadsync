@@ -44,10 +44,10 @@ Your settings, profiles, and scores are stored outside the install folder (see
 
 ## Prerequisites
 
-Before building, ensure you have the following installed on your system:
-
-1.  **Rust**: Install via [rustup](https://rustup.rs/).
-2.  **Vulkan SDK**: Download and install the SDK for your operating system from the [LunarG website](https://www.lunarg.com/vulkan-sdk/).
+Install **Rust** via [rustup](https://www.rust-lang.org/tools/install).
+The Vulkan renderer loads the system driver at runtime. Checked-in bindings
+and precompiled shaders let you build without the Vulkan SDK. The SDK is
+useful for validation layers and [regenerating the Vulkan bindings](crates/deadlib-render-backend-vulkan/README.md).
 
 ### Windows build dependencies
 
@@ -88,13 +88,20 @@ boundary, shared host clock, and standalone silence/reopen checks on each platfo
 
 ### Native renderers
 
-The game ships only native renderers. **Vulkan** is the native renderer
-developed to preserve the smooth presentation behavior of the former WGPU
-backend (previously named Vulkan (paced)). The original independent Vulkan
-implementation has been retired. OpenGL, Software and (on macOS) Metal
-remain available. Existing Vulkan, Vulkan (paced), and Vulkan (wgpu) saved
-choices resolve to the same backend; on Windows 7 and 32-bit builds they
-fall back to OpenGL. See [Vulkan consolidation](docs/performance/2026-12-09-single-vulkan-backend.md).
+Choose a renderer under **Graphics > Video Renderer**. Each supported
+graphics API has one entry. Existing `VideoRenderer` values including
+`(Preview)` names still load and use the standard name on the next save.
+
+- **OpenGL** is the default. The renderer automatically uses desktop OpenGL
+  3.3+ or the compatibility path on older desktop drivers down to 2.1.
+  Linux and BSD also support OpenGL ES 3.0+ through EGL. Offscreen effects
+  require framebuffer objects. For unsupported hardware, set
+  `VideoRenderer=Software` under `[Options]` in `deadsync.ini`.
+- **DirectX** uses Direct3D 11 on Windows builds other than Windows 7.
+- **Metal** is available on macOS.
+- **Vulkan** automatically uses modern presentation features when the driver
+  supports them. It keeps standard swapchain presentation available on older
+  drivers. On Windows 7 and 32-bit builds, saved Vulkan choices use OpenGL.
 
 ### macOS build dependencies (Homebrew)
 
@@ -104,16 +111,12 @@ xcode-select --install          # C/C++ toolchain and linker
 brew install vulkan-loader molten-vk
 ```
 
-- **vulkan-loader** — the `libvulkan` the engine links against and loads at runtime.
+- **vulkan-loader** — the `libvulkan` library loaded at runtime.
 - **molten-vk** — the Vulkan-to-Metal driver that makes Vulkan actually run on Apple GPUs.
 - The **Xcode Command Line Tools** provide the compiler and linker.
 
-DeadSync also includes a direct native **Metal** renderer. Choose `Metal`
-under Graphics > Video Renderer to use it. The separate opt-in
-`Metal (Preview)` backend uses a bounded, independent drawable acquisition
-worker and persistent per-slot GPU streams; native Metal remains available.
-Both Metal renderers need only Apple's system Metal framework; the Homebrew
-Vulkan packages above remain necessary while the Vulkan backend is part of the default build.
+The **Metal** renderer uses Apple's system frameworks. The default macOS
+build also includes Vulkan, which needs the Homebrew packages above.
 
 You do **not** need the LunarG Vulkan SDK for a normal build/run on macOS — the
 Homebrew loader + MoltenVK are enough. Install the SDK only if you want the
@@ -145,7 +148,7 @@ export RUSTFLAGS="-L native=$brew_prefix/lib -L native=$brew_prefix/opt/vulkan-l
 
 ### BSD build dependencies (FreeBSD)
 ```bash
-pkg install python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers hidapi dbus
+pkg install python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers dbus
 ```
 
 Native folder browsing on Linux and FreeBSD uses the desktop's XDG FileChooser

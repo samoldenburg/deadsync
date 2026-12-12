@@ -57,9 +57,11 @@ fn engine_initialization_receives_host_identity_and_log_path() {
     assert!(shell.contains("engine_name: c\"DeadSync Engine\""));
     assert!(!vulkan.contains("c\"DeadSync"));
 
-    for backend in ["metal"] {
-        let source = read_source(root.join(format!("crates/deadlib-render-backend-{backend}/src/lib.rs")))
-            .expect("graphics backend source");
+    for path in [
+        "crates/deadlib-render/src/metal.rs",
+        "crates/deadlib-render-backend-metal/src/lib.rs",
+    ] {
+        let source = read_source(root.join(path)).expect("graphics backend source");
         assert!(!source.contains("set_label(\"DeadSync"));
         assert!(!source.contains("label: Some(\"deadsync"));
     }
@@ -1656,6 +1658,8 @@ const RENDER_BACKEND_IMPORT_SCAN_DIRS: &[&str] = &[
 
 const RENDER_BACKEND_IMPORTS: &[&str] = &[
     "deadlib_render_backend_gl",
+    "deadlib_render_backend_directx",
+    "deadlib_render_backend_metal",
     "deadlib_render_backend_software",
     "deadlib_render_backend_vulkan",
 ];
@@ -5639,6 +5643,22 @@ fn software_presentation_is_owned_by_the_native_backend() {
 }
 
 #[test]
+fn profiles_and_palettes_use_dependency_free_native_uuids() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let package = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-uuid\""))
+        .expect("native UUID package");
+    assert!(!package.contains("dependencies ="));
+    for owner in ["deadsync-profile", "deadsync-config"] {
+        let manifest = read_source(root.join(format!("crates/{owner}/Cargo.toml"))).unwrap();
+        assert!(manifest.contains("deadlib-uuid"));
+        assert!(!manifest.lines().any(|line| line.starts_with("uuid =")));
+    }
+}
+
+#[test]
 fn sha256_is_owned_by_dependency_free_deadlib_hash() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lock = read_source(root.join("Cargo.lock")).unwrap();
@@ -5661,6 +5681,22 @@ fn paced_vulkan_owns_its_vulkan_resources() {
     let backend = root.join("crates/deadlib-render-backend-vulkan");
     let manifest = read_source(backend.join("Cargo.toml")).unwrap();
     assert!(!manifest.lines().any(|line| line.trim_start().starts_with("wgpu =")));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!lock.contains("name = \"ash\""));
+    let package = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-render-backend-vulkan\""))
+        .expect("game Vulkan package");
+    let dependencies = package.split_once("dependencies = [").unwrap().1;
+    for dependency in dependencies.split(']').next().unwrap().lines().map(str::trim) {
+        assert!(
+            dependency.is_empty() || dependency.starts_with("\"deadlib-"),
+            "external Vulkan dependency {dependency}"
+        );
+    }
+    let dispatch = read_source(backend.join("src/api.rs")).unwrap();
+    assert!(dispatch.contains("VulkanLoader::open()"));
+    assert!(dispatch.contains("DeviceFns::load("));
     let owner = read_source(backend.join("src/lib.rs")).unwrap();
     assert!(owner.contains("mod paced;"));
     assert!(owner.contains("pub use paced::{State, Texture, TextureLookup};"));
@@ -5683,7 +5719,7 @@ fn paced_vulkan_owns_its_vulkan_resources() {
     assert!(swapchain.contains("acquire_next_image(") && swapchain.contains("queue_present("));
     let pipelines = read_source(backend.join("src/paced/pipelines.rs")).unwrap();
     let scene = read_source(backend.join("src/paced/scene.rs")).unwrap();
-    assert!(pipelines.contains("include_bytes!") && pipelines.contains("create_graphics_pipelines("));
+    assert!(pipelines.contains("include_bytes!") && pipelines.contains("create_graphics_pipeline("));
     assert!(scene.contains("resolve_textured_meshes(") && scene.contains("cmd_draw_indexed("));
     let offscreen = read_source(backend.join("src/paced/offscreen.rs")).unwrap();
     let textures = read_source(backend.join("src/paced/textures.rs")).unwrap();
@@ -5731,12 +5767,9 @@ fn bincode_wire_schemas_are_dependency_free_and_nonprocedural() {
 }
 
 #[test]
-fn opengl_context_is_native_without_glutin() {
+fn opengl_scene_uses_native_contexts_on_all_desktops() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let backend = root.join("crates/deadlib-render-backend-gl");
-    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
     let lock = read_source(root.join("Cargo.lock")).unwrap();
-    assert!(!manifest.lines().any(|line| line.trim_start().starts_with("glutin =")));
     for package in [
         "glutin",
         "glutin_egl_sys",
@@ -5744,18 +5777,26 @@ fn opengl_context_is_native_without_glutin() {
         "glutin_wgl_sys",
         "gl_generator",
         "khronos_api",
+        "glow",
+        "metal",
     ] {
-        assert!(!lock.contains(&format!("name = \"{package}\"")), "{package}");
+        assert!(
+            !lock.contains(&format!("name = \"{package}\"")),
+            "{package}"
+        );
     }
-    let source = read_source(backend.join("src/lib.rs")).unwrap();
-    assert!(source.contains("gl_context: NativeContext"));
-    assert!(!source.contains("glutin::"));
+    let adapter = read_source(root.join("crates/deadlib-render/src/opengl.rs")).unwrap();
+    assert!(adapter.contains("SceneRenderer::new_win32"));
+    assert!(adapter.contains("SceneRenderer::new_current"));
     for (file, native_call) in [
-        ("wgl.rs", "wglCreateContext"),
-        ("egl.rs", "eglCreateContext"),
-        ("cgl.rs", "NSOpenGLContext"),
+        (
+            "deadlib-render-backend-gl/src/wgl.rs",
+            "wglCreateContext",
+        ),
+        ("deadlib-render/src/opengl/egl.rs", "eglCreateContext"),
+        ("deadlib-render/src/opengl/cgl.rs", "NSOpenGLContext"),
     ] {
-        let source = read_source(backend.join("src/native_context").join(file)).unwrap();
+        let source = read_source(root.join("crates").join(file)).unwrap();
         assert!(source.contains(native_call), "{file}");
         assert!(!source.contains("glutin::"), "{file}");
     }
@@ -5784,7 +5825,20 @@ fn renderer_workspace_has_no_wgpu_or_runtime_shader_compiler() {
 }
 
 #[test]
-fn vulkan_has_native_and_explicit_preview_choices() {
+fn render_backend_names_are_canonical() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let mut backends: Vec<_> = lock
+        .lines()
+        .filter_map(|line| line.strip_prefix("name = \"deadlib-render-backend-"))
+        .filter_map(|name| name.strip_suffix('"'))
+        .collect();
+    backends.sort_unstable();
+    assert_eq!(backends, ["directx", "gl", "metal", "software", "vulkan"]);
+}
+
+#[test]
+fn vulkan_has_one_choice_with_capability_based_presentation() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend = root.join("crates/deadlib-render-backend-vulkan");
     let owner = read_source(backend.join("src/lib.rs")).unwrap();
@@ -5801,84 +5855,97 @@ fn vulkan_has_native_and_explicit_preview_choices() {
     assert!(!core.contains("VulkanPaced"));
     assert!(!theme.contains("VulkanPaced"));
     assert_eq!(facade.matches("BackendType::Vulkan =>").count(), 1);
-    assert_eq!(facade.matches("BackendType::VulkanPreview =>").count(),1);
-    assert!(facade.contains("vulkan::State::new_preview"));
-    assert!(core.contains("Self::VulkanPreview => f.write_str(\"Vulkan (Preview)\")"));
+    for source in [&facade, &core, &theme] {
+        for removed in [
+            "VulkanPreview",
+            "MetalPreview",
+            "OpenGLPreview",
+            "OpenGlPreview",
+        ] {
+            assert!(!source.contains(removed), "{removed}");
+        }
+    }
+    let context = read_source(backend.join("src/paced/context.rs")).unwrap();
+    assert!(context.contains("interop::SURFACE_CAPABILITIES_EXTENSION"));
+    assert!(context.contains("ModernPresentation::probe("));
+    assert!(!context.contains("preview_requested"));
     assert!(facade.contains("options.vulkan_instance_names"));
 }
 
 #[test]
-fn vulkan_deadline_preview_is_dependency_free_and_explicitly_bridged() {
+fn vulkan_wsi_is_dependency_free_and_explicitly_bridged() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let preview = root.join("crates/deadlib-render-backend-vulkan-preview");
-    let manifest = read_source(preview.join("Cargo.toml")).unwrap();
-    assert!(preview.join("src/renderer.rs").is_file());
-    assert!(!preview.join("build.rs").exists());
+    let backend = root.join("crates/deadlib-render-backend-vulkan/wsi");
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
+    assert!(backend.join("src/interop.rs").is_file());
+    assert!(!backend.join("build.rs").exists());
     let mut dependencies = false;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
             dependencies = line.contains("dependencies");
         } else if dependencies && !line.is_empty() && !line.starts_with('#') {
-            panic!("Vulkan preview has a Cargo dependency: {line}");
+            panic!("Vulkan WSI has a Cargo dependency: {line}");
         }
     }
     let lock = read_source(root.join("Cargo.lock")).unwrap();
     let package = lock
         .split("[[package]]")
-        .find(|section| section.contains("name = \"deadlib-render-backend-vulkan-preview\""))
-        .expect("preview workspace lock entry");
+        .find(|section| section.contains("name = \"deadlib-vulkan-wsi\""))
+        .expect("workspace lock entry");
     assert!(!package.contains("dependencies ="));
     for owner in ["crates/deadlib-render", ""] {
-        let production=read_source(root.join(owner).join("Cargo.toml")).unwrap();
-        assert!(!production.lines().any(|line| line.trim_start().starts_with("deadlib-render-backend-vulkan-preview =")));
+        let production = read_source(root.join(owner).join("Cargo.toml")).unwrap();
+        assert!(
+            !production
+                .lines()
+                .any(|line| line.trim_start().starts_with("deadlib-vulkan-wsi ="))
+        );
     }
-    let bridge=read_source(root.join("crates/deadlib-render-backend-vulkan/Cargo.toml")).unwrap();
-    assert!(bridge.contains("deadlib-render-backend-vulkan-preview = { path = \"../deadlib-render-backend-vulkan-preview\" }"));
-
+    let bridge = read_source(root.join("crates/deadlib-render-backend-vulkan/Cargo.toml")).unwrap();
+    assert!(bridge.contains("deadlib-vulkan-wsi = { path = \"wsi\" }"));
 }
 
 #[test]
-fn opengl_deadline_preview_is_dependency_free_and_explicitly_bridged() {
+fn opengl_backend_is_dependency_free_and_explicitly_bridged() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let name = "deadlib-render-backend-gl-preview";
-    let preview = root.join("crates").join(name);
-    let manifest = read_source(preview.join("Cargo.toml")).unwrap();
-    assert!(preview.join("src/renderer.rs").is_file());
-    assert!(!preview.join("build.rs").exists());
+    let name = "deadlib-render-backend-gl";
+    let backend = root.join("crates").join(name);
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
+    assert!(backend.join("src/renderer.rs").is_file());
+    assert!(!backend.join("build.rs").exists());
     let mut dependencies = false;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
             dependencies = line.contains("dependencies");
         } else if dependencies && !line.is_empty() && !line.starts_with('#') {
-            panic!("OpenGL preview has a Cargo dependency: {line}");
+            panic!("OpenGL backend has a Cargo dependency: {line}");
         }
     }
     let lock = read_source(root.join("Cargo.lock")).unwrap();
     let package = lock
         .split("[[package]]")
         .find(|section| section.contains(&format!("name = \"{name}\"")))
-        .expect("preview workspace lock entry");
+        .expect("workspace lock entry");
     assert!(!package.contains("dependencies ="));
-    for owner in ["", "crates/deadlib-render-backend-gl"] {
-        let production = read_source(root.join(owner).join("Cargo.toml")).unwrap();
-        assert!(
-            !production
-                .lines()
-                .any(|line| line.trim_start().starts_with(&format!("{name} =")))
-        );
-    }
+    let app = read_source(root.join("Cargo.toml")).unwrap();
+    assert!(
+        !app.lines()
+            .any(|line| line.trim_start().starts_with(&format!("{name} =")))
+    );
     let bridge = read_source(root.join("crates/deadlib-render/Cargo.toml")).unwrap();
-    assert!(bridge.contains("deadlib-render-backend-gl-preview = { path = \"../deadlib-render-backend-gl-preview\" }"));
+    assert!(bridge.contains(
+        "deadlib-render-backend-gl = { path = \"../deadlib-render-backend-gl\" }"
+    ));
     let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
-    assert_eq!(facade.matches("BackendType::OpenGLPreview =>").count(), 1);
-    assert!(facade.contains("mod opengl_preview;"));
+    assert_eq!(facade.matches("BackendType::OpenGL =>").count(), 1);
+    assert!(facade.contains("mod opengl;"));
 }
 
 #[test]
-fn directx_deadline_preview_is_dependency_free_and_explicitly_bridged() {
+fn directx_backend_is_dependency_free_and_explicitly_bridged() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let name = "deadlib-render-backend-directx-preview";
-    let preview = root.join("crates").join(name);
+    let name = "deadlib-render-backend-directx";
+    let backend = root.join("crates").join(name);
     for file in [
         "src/abi.rs",
         "src/renderer.rs",
@@ -5900,32 +5967,30 @@ fn directx_deadline_preview_is_dependency_free_and_explicitly_bridged() {
         "shaders/vs_strip.dxbc",
         "shaders/ps_main.dxbc",
     ] {
-        assert!(preview.join(file).is_file(), "missing {file}");
+        assert!(backend.join(file).is_file(), "missing {file}");
     }
-    assert!(!preview.join("build.rs").exists());
-    let manifest = read_source(preview.join("Cargo.toml")).unwrap();
+    assert!(!backend.join("build.rs").exists());
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
     let mut dependencies = false;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
             dependencies = line.contains("dependencies");
         } else if dependencies && !line.is_empty() && !line.starts_with('#') {
-            panic!("DirectX preview has a Cargo dependency: {line}");
+            panic!("DirectX backend has a Cargo dependency: {line}");
         }
     }
     let lock = read_source(root.join("Cargo.lock")).unwrap();
     let package = lock
         .split("[[package]]")
         .find(|section| section.contains(&format!("name = \"{name}\"")))
-        .expect("preview workspace lock entry");
+        .expect("workspace lock entry");
     assert!(!package.contains("dependencies ="));
     for owner in [
         "",
-        "crates/deadlib-render-backend-gl",
         "crates/deadlib-render-backend-vulkan",
-        "crates/deadlib-render-backend-gl-preview",
+        "crates/deadlib-render-backend-gl",
         "crates/deadlib-render-backend-metal",
-        "crates/deadlib-render-backend-metal-preview",
-        "crates/deadlib-render-backend-vulkan-preview",
+        "crates/deadlib-render-backend-vulkan/wsi",
         "crates/deadlib-render-backend-software",
     ] {
         let manifest = read_source(root.join(owner).join("Cargo.toml")).unwrap();
@@ -5935,57 +6000,60 @@ fn directx_deadline_preview_is_dependency_free_and_explicitly_bridged() {
                 .any(|line| line.trim_start().starts_with(&format!("{name} =")))
         );
     }
-    let abi = read_source(preview.join("src/abi.rs")).unwrap();
+    let abi = read_source(backend.join("src/abi.rs")).unwrap();
     assert!(
         !abi.contains("D3DCompile"),
         "shader compilation must remain offline"
     );
     let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
-    assert_eq!(facade.matches("BackendType::DirectXPreview =>").count(), 1);
-    assert!(facade.contains("#[cfg(all(target_os = \"windows\", not(target_vendor = \"win7\")))]\nmod directx_preview;"));
+    assert_eq!(facade.matches("BackendType::DirectX =>").count(), 1);
+    assert!(facade.contains(
+        "#[cfg(all(target_os = \"windows\", not(target_vendor = \"win7\")))]\nmod directx;"
+    ));
     let manifest = read_source(root.join("crates/deadlib-render/Cargo.toml")).unwrap();
-    assert!(manifest.contains("deadlib-render-backend-directx-preview = { path = \"../deadlib-render-backend-directx-preview\" }"));
+    assert!(manifest.contains("deadlib-render-backend-directx = { path = \"../deadlib-render-backend-directx\" }"));
     let windows = manifest.split("[target.'cfg(all(target_os = \"windows\", not(target_vendor = \"win7\")))'.dependencies]").nth(1).unwrap().split('[').next().unwrap();
-    assert!(windows.contains("deadlib-render-backend-directx-preview"));
-    assert!(root.join("crates/deadlib-render/src/directx_preview.rs").is_file());
+    assert!(windows.contains("deadlib-render-backend-directx"));
+    assert!(root.join("crates/deadlib-render/src/directx.rs").is_file());
 }
 
 #[test]
-fn metal_deadline_preview_is_dependency_free_and_explicitly_bridged() {
+fn metal_backend_is_dependency_free_and_explicitly_bridged() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let name = "deadlib-render-backend-metal-preview";
-    let preview = root.join("crates").join(name);
-    assert!(preview.join("src/renderer.rs").is_file());
-    assert!(preview.join("shaders/sprite.metal").is_file());
-    assert!(preview.join("shaders/scene.metal").is_file());
-    assert!(preview.join("src/scene_metal.rs").is_file());
-    assert!(preview.join("src/presentation.rs").is_file());
-    assert!(preview.join("src/presentation_metal.rs").is_file());
-    assert!(!preview.join("build.rs").exists());
-    let manifest = read_source(preview.join("Cargo.toml")).unwrap();
+    let name = "deadlib-render-backend-metal";
+    let backend = root.join("crates").join(name);
+    assert!(backend.join("src/renderer.rs").is_file());
+    assert!(backend.join("shaders/sprite.metal").is_file());
+    assert!(backend.join("shaders/scene.metal").is_file());
+    assert!(backend.join("src/scene_metal.rs").is_file());
+    assert!(backend.join("src/presentation.rs").is_file());
+    assert!(backend.join("src/presentation_metal.rs").is_file());
+    assert!(!backend.join("build.rs").exists());
+    let manifest = read_source(backend.join("Cargo.toml")).unwrap();
     let mut dependencies = false;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
             dependencies = line.contains("dependencies");
         } else if dependencies && !line.is_empty() && !line.starts_with('#') {
-            panic!("Metal preview has a Cargo dependency: {line}");
+            panic!("Metal backend has a Cargo dependency: {line}");
         }
     }
     let lock = read_source(root.join("Cargo.lock")).unwrap();
     let package = lock
         .split("[[package]]")
         .find(|section| section.contains(&format!("name = \"{name}\"")))
-        .expect("preview workspace lock entry");
+        .expect("workspace lock entry");
     assert!(!package.contains("dependencies ="));
-    for owner in ["", "crates/deadlib-render-backend-metal"] {
-        let production = read_source(root.join(owner).join("Cargo.toml")).unwrap();
-        assert!(!production.lines().any(|line| line.trim_start().starts_with(&format!("{name} ="))));
-    }
+    let app = read_source(root.join("Cargo.toml")).unwrap();
+    assert!(
+        !app.lines()
+            .any(|line| line.trim_start().starts_with(&format!("{name} =")))
+    );
     let bridge = read_source(root.join("crates/deadlib-render/Cargo.toml")).unwrap();
-    assert!(bridge.contains("deadlib-render-backend-metal-preview = { path = \"../deadlib-render-backend-metal-preview\" }"));
+    assert!(bridge.contains("deadlib-render-backend-metal = { path = \"../deadlib-render-backend-metal\" }"));
     let facade = read_source(root.join("crates/deadlib-render/src/lib.rs")).unwrap();
-    assert_eq!(facade.matches("BackendType::MetalPreview =>").count(), 1);
-    assert!(facade.contains("#[cfg(target_os = \"macos\")]\nmod metal_preview;"));
+    assert_eq!(facade.matches("BackendType::Metal =>").count(), 1);
+    assert!(facade.contains("#[cfg(target_os = \"macos\")]\nmod metal;"));
 }
 
 #[test]
@@ -10057,17 +10125,63 @@ fn audio_analysis_and_replaygain_persistence_have_separate_owners() {
 }
 
 #[test]
+fn hid_clients_share_the_dependency_free_native_transport() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    assert!(!lock.contains("name = \"hidapi\""));
+    let hid = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-hid\""))
+        .expect("deadlib-hid package");
+    assert!(!hid.contains("dependencies ="));
+    for client in [
+        "deadsync-input-fsr",
+        "deadsync-lights",
+        "deadsync-reflex",
+        "deadsync-smx/sdk",
+    ] {
+        let manifest = read_source(root.join("crates").join(client).join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("deadlib-hid"), "{client}");
+    }
+}
+
+#[test]
+fn teejusb_uses_dependency_free_native_serial_transport() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let serial = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-serial\""))
+        .expect("deadlib-serial package");
+    assert!(!serial.contains("dependencies ="));
+    let fsr = read_source(root.join("crates/deadsync-input-fsr/Cargo.toml")).unwrap();
+    assert!(fsr.contains("deadlib-serial"));
+    assert!(!fsr.contains("serialport"));
+}
+
+#[test]
 fn ble_transport_stays_separate_from_heart_rate_policy() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ble = root.join("crates/deadlib-ble");
     let heart_rate = root.join("crates/deadsync-heart-rate");
     let manifest = read_source(ble.join("Cargo.toml")).expect("BLE manifest");
-    assert!(manifest.contains("btleplug"));
-    assert!(manifest.contains("not(target_vendor = \"win7\")"));
+    assert!(!manifest.contains("dependencies]"));
     assert!(!manifest.contains("deadsync-"));
+    let lock = read_source(root.join("Cargo.lock")).unwrap();
+    let package = lock
+        .split("[[package]]")
+        .find(|package| package.contains("name = \"deadlib-ble\""))
+        .expect("BLE package");
+    assert!(!package.contains("dependencies ="));
+    let facade = production_source(&ble.join("src/lib.rs"));
+    assert!(facade.contains("not(target_vendor = \"win7\")"));
+    assert!(facade.contains("unsupported.rs"));
 
     let backend = production_source(&ble.join("src/platform.rs"));
-    assert!(backend.contains("peripheral.id().to_string()"));
+    for native in ["windows", "linux", "macos"] {
+        assert!(backend.contains(&format!("platform/{native}.rs")));
+        assert!(ble.join(format!("src/platform/{native}.rs")).is_file());
+    }
     assert!(backend.contains("Event::Notification"));
     for token in ["PlayerReading", "parse_heart_rate_measurement", "HEART_RATE_SERVICE"] {
         assert!(!backend.contains(token), "BLE backend owns heart-rate policy {token}");
@@ -16170,8 +16284,9 @@ fn render_uploads_are_native_and_bytemuck_is_test_only() {
         }
         let source = read_source(dir.join("src/lib.rs")).unwrap();
         assert!(!source.contains("bytemuck::"), "{owner}");
-        if owner != "deadlib-render-core" {
-            assert!(source.contains("deadlib_render_core::upload"), "{owner}");
+        if owner == "deadlib-render-backend-vulkan" {
+            let textures = read_source(dir.join("src/paced/textures.rs")).unwrap();
+            assert!(textures.contains("upload::as_bytes"), "{owner}");
         }
     }
     let source = read_source(root.join("crates/deadlib-render-core/src/upload.rs")).unwrap();

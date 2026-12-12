@@ -61,14 +61,29 @@ impl LookupKey for Key<'_> {
         self.matches(value, strings)
     }
 }
-impl LookupKey for f64 {
+#[derive(Clone, Copy)]
+enum ScalarKey {
+    Nil,
+    Boolean(bool),
+    Number(f64),
+}
+impl LookupKey for ScalarKey {
     #[inline]
     fn lookup_hash(&self) -> Option<usize> {
-        number_hash(*self)
+        match *self {
+            Self::Nil => Some(mix_bits(0x9e3779b97f4a7c15)),
+            Self::Boolean(v) => Some(mix_bits(0xc2b2ae3d27d4eb4f ^ u64::from(v))),
+            Self::Number(v) => number_hash(v),
+        }
     }
     #[inline]
     fn matches_constant(&self, value: &Constant, _: &[u8]) -> bool {
-        matches!(value, Constant::Number(other) if *other == *self)
+        match (*self, value) {
+            (Self::Nil, Constant::Nil) => true,
+            (Self::Boolean(a), Constant::Boolean(b)) => a == *b,
+            (Self::Number(a), Constant::Number(b)) => a == *b,
+            _ => false,
+        }
     }
 }
 impl LookupKey for &[u8] {
@@ -156,10 +171,8 @@ impl Constants {
         fn attach<T>(buffer: &mut AstBuffer<T>, storage: &mut [std::mem::MaybeUninit<T>]) {
             if buffer.capacity() == 0 {
                 unsafe {
-                    buffer.attach(
-                        std::ptr::NonNull::new(storage.as_mut_ptr().cast()).unwrap(),
-                        storage.len(),
-                    );
+                    let len = storage.len();
+                    buffer.attach(std::ptr::NonNull::from(storage).cast(), len);
                 }
             }
         }
@@ -167,6 +180,28 @@ impl Constants {
         attach(&mut self.strings, &mut workspace.strings);
         attach(&mut self.slots, &mut workspace.slots);
         attach(&mut self.source_ids, &mut workspace.source_ids);
+    }
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn attach_direct_workspace(
+        &mut self,
+        bound: &mut [std::mem::MaybeUninit<Value>],
+        strings: &mut [std::mem::MaybeUninit<u8>],
+        slots: &mut [std::mem::MaybeUninit<u32>],
+    ) {
+        // SAFETY: closed direct compilation retains the exclusive slices until
+        // detach, including when its root function sits in the parent list.
+        // Direct compilation never populates `source_ids`.
+        fn attach<T>(buffer: &mut AstBuffer<T>, storage: &mut [std::mem::MaybeUninit<T>]) {
+            if buffer.capacity() == 0 {
+                unsafe {
+                    let len = storage.len();
+                    buffer.attach(std::ptr::NonNull::from(storage).cast(), len);
+                }
+            }
+        }
+        attach(&mut self.bound, bound);
+        attach(&mut self.strings, strings);
+        attach(&mut self.slots, slots);
     }
     pub(super) fn detach_workspace(&mut self) {
         debug_assert!(
@@ -243,6 +278,7 @@ impl Constants {
         self.finish_reusing(PackedConstants::default())
     }
 
+    #[inline(never)]
     pub fn finish_reusing(&mut self, mut pool: PackedConstants) -> Result<PackedConstants, Error> {
         pool.try_replace(&mut self.values, &self.strings)?;
         self.clear();
@@ -270,6 +306,8 @@ impl Constants {
         self.lookup_strings = false;
         self.shared_source = None;
     }
+    #[cold]
+    #[inline(never)]
     fn rebuild(&mut self) -> Result<(), Error> {
         self.slots.clear();
         self.slots
@@ -349,17 +387,15 @@ impl Constants {
     pub fn intern(&mut self, value: Constant) -> Result<Option<u32>, Error> {
         self.intern_with_binder(value, None)
     }
-    pub fn intern_with_binder(
+    #[cold]
+    #[inline(never)]
+    fn intern_string_constant(
         &mut self,
         value: Constant,
         binder: Option<&mut (dyn ConstantBinder + '_)>,
     ) -> Result<Option<u32>, Error> {
-        let key = Key::from_constant(&value, &[]);
-        if matches!(key, Key::String(_)) {
-            self.enable_string_lookup();
-        }
-        let entry = match key {
-            Key::Number(value) => self.lookup(value)?,
+        self.enable_string_lookup();
+        let entry = match Key::from_constant(&value, &[]) {
             Key::String(bytes) => self.lookup(bytes)?,
             key => self.lookup(key)?,
         };
@@ -367,16 +403,9 @@ impl Constants {
             Entry::Present(id) => Ok(Some(id)),
             Entry::Vacant(slot, tag) => {
                 let bound = match binder {
-                    Some(binder) => Some(match &value {
-                        Constant::Nil => Value::Nil,
-                        Constant::Boolean(v) => Value::Boolean(*v),
-                        Constant::Number(v) => Value::Number(*v),
-                        Constant::String(_)
-                        | Constant::PooledString { .. }
-                        | Constant::SharedString(_) => binder.intern_string(
-                            value.string(&self.strings).expect("constant string"),
-                        )?,
-                    }),
+                    Some(binder) => Some(binder.intern_string(
+                        value.string(&self.strings).expect("constant string"),
+                    )?),
                     None => None,
                 };
                 let id = self.append(value, slot, tag)?;
@@ -389,10 +418,41 @@ impl Constants {
             }
         }
     }
+
+    pub fn intern_with_binder(
+        &mut self,
+        value: Constant,
+        binder: Option<&mut (dyn ConstantBinder + '_)>,
+    ) -> Result<Option<u32>, Error> {
+        let key = match value {
+            Constant::Number(number) => ScalarKey::Number(number),
+            Constant::Nil => ScalarKey::Nil,
+            Constant::Boolean(flag) => ScalarKey::Boolean(flag),
+            Constant::String(_) | Constant::PooledString { .. } | Constant::SharedString(_) => {
+                return self.intern_string_constant(value, binder);
+            }
+        };
+        match self.lookup(key)? {
+            Entry::Present(id) => Ok(Some(id)),
+            Entry::Vacant(slot, tag) => {
+                let (constant, bound) = match key {
+                    ScalarKey::Nil => (Constant::Nil, Value::Nil),
+                    ScalarKey::Boolean(v) => (Constant::Boolean(v), Value::Boolean(v)),
+                    ScalarKey::Number(v) => (Constant::Number(v), Value::Number(v)),
+                };
+                let id = self.append(constant, slot, tag)?;
+                if id.is_some() && binder.is_some() {
+                    self.bound.try_push(bound)?;
+                }
+                Ok(id)
+            }
+        }
+    }
     #[cfg(test)]
     pub fn string(&mut self, bytes: &[u8]) -> Result<Option<u32>, Error> {
         self.string_with_binder(bytes, None)
     }
+    #[inline(never)]
     pub fn string_with_binder(
         &mut self,
         bytes: &[u8],
@@ -425,6 +485,13 @@ impl Constants {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn append_owned_string(&mut self, bytes: &[u8], slot: usize, tag: u32) -> Result<Option<u32>, Error> {
+        let value = Constant::try_string(bytes)?;
+        self.append(value, slot, tag)
+    }
+
     fn append_string(&mut self, bytes: &[u8], slot: usize, tag: u32) -> Result<Option<u32>, Error> {
         if bytes.len() >= 4096
             && let Some(value) = self.shared_string(bytes)?
@@ -432,22 +499,25 @@ impl Constants {
             return self.append(value, slot, tag);
         }
         let start = self.strings.len();
-        let end = start
+        let Some(end) = start
             .checked_add(bytes.len())
-            .and_then(|end| u32::try_from(end).ok());
-        let value = if let Some(end) = end {
-            self.strings.try_extend_from_slice(bytes)?;
+            .and_then(|end| u32::try_from(end).ok())
+        else {
+            return self.append_owned_string(bytes, slot, tag);
+        };
+        self.strings.try_extend_from_slice(bytes)?;
+        self.append(
             Constant::PooledString {
                 start: start as u32,
                 end,
-            }
-        } else {
-            Constant::try_string(bytes)?
-        };
-        self.append(value, slot, tag)
+            },
+            slot,
+            tag,
+        )
     }
 
     #[cold]
+    #[inline(never)]
     fn shared_string(&self, bytes: &[u8]) -> Result<Option<Constant>, Error> {
         let Some(source) = &self.shared_source else {
             return Ok(None);
@@ -504,13 +574,23 @@ impl Constants {
     ) -> Result<Option<u32>, Error> {
         self.source_string_with_binder(spelling, source, None)
     }
+    #[inline(always)]
     pub fn source_string_with_binder<'a>(
         &mut self,
         spelling: impl Into<LexemeView<'a>>,
         source: &[u8],
         binder: Option<&mut (dyn ConstantBinder + '_)>,
     ) -> Result<Option<u32>, Error> {
-        let spelling = spelling.into();
+        self.source_string_view_with_binder(spelling.into(), source, binder)
+    }
+
+    #[inline(never)]
+    fn source_string_view_with_binder(
+        &mut self,
+        spelling: LexemeView<'_>,
+        source: &[u8],
+        binder: Option<&mut (dyn ConstantBinder + '_)>,
+    ) -> Result<Option<u32>, Error> {
         let Some(slot) = spelling.string_slot() else {
             return self.string_with_binder(spelling.bytes(source), binder);
         };

@@ -4,13 +4,11 @@ use super::{
     memory::{Allocation, Allocator, Request},
 };
 use crate::native_surface;
-use ash::{
-    Device, Entry, Instance,
-    ext::debug_utils,
-    khr::{surface, swapchain, timeline_semaphore},
-    vk::{self, Handle},
+use crate::{
+    api::{DebugUtils, Device, Entry, Instance, Timeline},
+    vk,
 };
-use deadlib_render_backend_vulkan_preview::interop::{self, ModernPresentation};
+use deadlib_vulkan_wsi::interop::{self, ModernPresentation};
 use deadlib_render_core::VulkanInstanceNames;
 use deadlib_window::{
     raw_window_handle::{HasDisplayHandle, HasWindowHandle},
@@ -56,15 +54,14 @@ pub(super) fn validation_errors() -> usize {
 }
 
 pub(super) enum CompletionApi {
-    TimelineCore,
-    TimelineKhr(timeline_semaphore::Device),
+    Timeline(Timeline),
     Fences,
 }
 impl CompletionApi {
     pub(super) fn name(&self) -> &'static str {
         match self {
-            Self::TimelineCore => "timeline-core",
-            Self::TimelineKhr(_) => "timeline-khr",
+            Self::Timeline(api) if api.core => "timeline-core",
+            Self::Timeline(_) => "timeline-khr",
             Self::Fences => "fence-pool",
         }
     }
@@ -78,7 +75,6 @@ pub(super) struct Context {
     // alive until every dependent Vulkan handle has been destroyed.
     _entry: Entry,
     pub(super) instance: Instance,
-    pub(super) surface_api: surface::Instance,
     surface: Mutex<Option<native_surface::CreatedSurface>>,
     device: Option<Device>,
     pub(super) physical: vk::PhysicalDevice,
@@ -88,17 +84,16 @@ pub(super) struct Context {
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     memory: Mutex<Allocator>,
     pub(super) completion: CompletionApi,
-    pub(super) preview_requested: bool,
     modern_present: Option<ModernPresentation>,
     #[cfg(test)]
     pub(super) validation_enabled: bool,
-    debug: Option<(debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    debug: Option<(DebugUtils, vk::DebugUtilsMessengerEXT)>,
     _window: Arc<Window>,
 }
 
-fn modern_error(error: deadlib_render_backend_vulkan_preview::Error) -> Box<dyn Error> {
+fn modern_error(error: deadlib_vulkan_wsi::Error) -> Box<dyn Error> {
     match error {
-        deadlib_render_backend_vulkan_preview::Error::Vulkan { code, .. } => {
+        deadlib_vulkan_wsi::Error::Vulkan { code, .. } => {
             vk::Result::from_raw(code).into()
         }
         other => other.into(),
@@ -125,23 +120,6 @@ impl Context {
         validation: bool,
         names: VulkanInstanceNames<'_>,
     ) -> Result<Arc<Self>> {
-        Self::new_with_mode(window, force_fences, validation, names, false)
-    }
-    pub(super) fn new_preview(
-        window: Arc<Window>,
-        force_fences: bool,
-        validation: bool,
-        names: VulkanInstanceNames<'_>,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_mode(window, force_fences, validation, names, true)
-    }
-    fn new_with_mode(
-        window: Arc<Window>,
-        force_fences: bool,
-        validation: bool,
-        names: VulkanInstanceNames<'_>,
-        preview_requested: bool,
-    ) -> Result<Arc<Self>> {
         let entry = unsafe { Entry::load()? };
         let loader_version =
             unsafe { entry.try_enumerate_instance_version()? }.unwrap_or(vk::API_VERSION_1_0);
@@ -152,7 +130,7 @@ impl Context {
         let mut base = native_surface::InstanceExtensions::new(window.display_handle()?.as_raw())?;
         let mut flags = vk::InstanceCreateFlags::empty();
         if cfg!(any(target_os = "macos", target_os = "ios")) {
-            base.push(ash::khr::portability_enumeration::NAME);
+            base.push(c"VK_KHR_portability_enumeration");
             flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
         }
         let mut extensions = base.as_slice().to_vec();
@@ -186,29 +164,28 @@ impl Context {
                 .into());
             }
         }
-        // Preview-only instance extension. Older validation layers do not
+        // Older validation layers do not
         // understand the rev-3 extension and continue validating legacy WSI.
-        let preview_probe = preview_requested
-            && instance_has(interop::SURFACE_CAPABILITIES_EXTENSION)
+        let probe_modern = instance_has(interop::SURFACE_CAPABILITIES_EXTENSION)
             && (!validation_enabled
                 || instance_layers.iter().any(|l| {
                     l.layer_name_as_c_str().is_ok_and(|n| n == layer)
                         && l.spec_version >= interop::MIN_VALIDATION_VERSION
                 }));
-        if preview_probe {
+        if probe_modern {
             extensions.push(interop::SURFACE_CAPABILITIES_EXTENSION.as_ptr());
         }
         // Match the reference's optional surface color-space exposure.
-        if instance_has(ash::ext::swapchain_colorspace::NAME) {
-            extensions.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
+        if instance_has(c"VK_EXT_swapchain_colorspace") {
+            extensions.push(c"VK_EXT_swapchain_colorspace".as_ptr());
         }
         let debug_enabled = validation_enabled
             && instance_exts.iter().any(|e| {
                 e.extension_name_as_c_str()
-                    .is_ok_and(|n| n == debug_utils::NAME)
+                    .is_ok_and(|n| n == c"VK_EXT_debug_utils")
             });
         if debug_enabled {
-            extensions.push(debug_utils::NAME.as_ptr());
+            extensions.push(c"VK_EXT_debug_utils".as_ptr());
         }
         if validation && !debug_enabled {
             return Err("requested Vulkan validation/debug messenger unavailable".into());
@@ -218,10 +195,10 @@ impl Context {
                 .iter()
                 .any(|e| {
                     e.extension_name_as_c_str()
-                        .is_ok_and(|n| n == ash::ext::validation_features::NAME)
+                        .is_ok_and(|n| n == c"VK_EXT_validation_features")
                 });
         if sync_validation {
-            extensions.push(ash::ext::validation_features::NAME.as_ptr());
+            extensions.push(c"VK_EXT_validation_features".as_ptr());
         }
         let validation_modes = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
         let mut validation_features =
@@ -236,14 +213,12 @@ impl Context {
         if sync_validation {
             info = info.push_next(&mut validation_features);
         }
-        let instance = unsafe { entry.create_instance(&info, None)? };
-        let surface_api = surface::Instance::new(&entry, &instance);
+        let instance = unsafe { entry.create_instance(&info)? };
         // From this point the partially initialized context owns every live
         // handle, so errors clean up in the same order as a normal shutdown.
         let mut context = Self {
             _entry: entry,
             instance,
-            surface_api,
             surface: Mutex::new(None),
             device: None,
             physical: vk::PhysicalDevice::null(),
@@ -253,7 +228,6 @@ impl Context {
             memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
             memory: Mutex::new(Allocator::default()),
             completion: CompletionApi::Fences,
-            preview_requested,
             modern_present: None,
             #[cfg(test)]
             validation_enabled,
@@ -261,7 +235,7 @@ impl Context {
             _window: window,
         };
         if debug_enabled {
-            let api = debug_utils::Instance::new(&context._entry, &context.instance);
+            let api = unsafe { context.instance.debug_utils(&context._entry)? };
             let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(
                     vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
@@ -273,7 +247,7 @@ impl Context {
                         | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
                 )
                 .pfn_user_callback(Some(debug_callback));
-            let messenger = unsafe { api.create_debug_utils_messenger(&info, None)? };
+            let messenger = unsafe { api.create_debug_utils_messenger(&info)? };
             context.debug = Some((api, messenger));
         }
         *context.surface.get_mut().unwrap() = Some(unsafe {
@@ -286,7 +260,6 @@ impl Context {
         });
         let selected = adapter::select(
             &context.instance,
-            &context.surface_api,
             context.surface(),
             api_version,
             force_fences,
@@ -297,7 +270,7 @@ impl Context {
         context.physical = physical;
         context.properties = props;
         context.memory_properties = selected.memory;
-        if preview_probe {
+        if probe_modern {
             let available = unsafe {
                 context
                     .instance
@@ -312,37 +285,28 @@ impl Context {
                 // Both caller handles belong to the instance retained by Context.
                 context.modern_present = unsafe {
                     ModernPresentation::probe(
-                        physical.as_raw() as usize as *mut c_void,
+                        physical.as_raw() as *mut c_void,
                         context.surface().as_raw(),
-                        |name| {
-                            context
-                                ._entry
-                                .get_instance_proc_addr(context.instance.handle(), name.as_ptr())
-                                .map_or(std::ptr::null(), |f| f as *const c_void)
-                        },
+                        |name| context._entry.proc_addr(&context.instance, name),
                     )
                 }
                 .map_err(modern_error)?;
             }
         }
-        if preview_requested {
-            if context.modern_present.is_some() {
-                deadlib_log::info!("Vulkan (Preview): modern presentation driver path enabled");
-            } else {
-                deadlib_log::warn!(
-                    "Vulkan (Preview): modern presentation unsupported; retaining native legacy WSI"
-                );
-            }
+        if context.modern_present.is_some() {
+            deadlib_log::info!("Vulkan: modern presentation enabled");
+        } else {
+            deadlib_log::info!("Vulkan: using standard swapchain presentation");
         }
         let enable_timeline = selected.completion != CompletionKind::Fences;
-        let mut device_exts = [swapchain::NAME.as_ptr(); 6];
+        let mut device_exts = [c"VK_KHR_swapchain".as_ptr(); 6];
         let mut extension_count = 1;
         if selected.portability_subset {
-            device_exts[extension_count] = ash::khr::portability_subset::NAME.as_ptr();
+            device_exts[extension_count] = c"VK_KHR_portability_subset".as_ptr();
             extension_count += 1;
         }
         if selected.completion == CompletionKind::Extension {
-            device_exts[extension_count] = timeline_semaphore::NAME.as_ptr();
+            device_exts[extension_count] = c"VK_KHR_timeline_semaphore".as_ptr();
             extension_count += 1;
         }
         if context.modern_present.is_some() {
@@ -370,21 +334,20 @@ impl Context {
                 modern.with_device_features(create.p_next, |head| {
                     let mut info = create;
                     info.p_next = head;
-                    context.instance.create_device(physical, &info, None)
+                    context.instance.create_device(physical, &info)
                 })?
             }
         } else {
-            unsafe { context.instance.create_device(physical, &create, None)? }
+            unsafe { context.instance.create_device(physical, &create)? }
         };
         context.queue = unsafe { device.get_device_queue(0, 0) };
-        context.completion = match selected.completion {
-            CompletionKind::Core => CompletionApi::TimelineCore,
-            CompletionKind::Extension => CompletionApi::TimelineKhr(
-                timeline_semaphore::Device::new(&context.instance, &device),
-            ),
-            CompletionKind::Fences => CompletionApi::Fences,
-        };
         context.device = Some(device);
+        if enable_timeline {
+            let core = selected.completion == CompletionKind::Core;
+            context.completion = CompletionApi::Timeline(unsafe {
+                context.instance.timeline(context.device(), core)?
+            });
+        }
         let device_name = props.device_name_as_c_str()?.to_string_lossy();
         let driver_name = selected
             .driver
@@ -473,7 +436,7 @@ impl Context {
         };
         let flags = unsafe {
             modern.swapchain_flags(
-                self.physical.as_raw() as usize as *mut c_void,
+                self.physical.as_raw() as *mut c_void,
                 self.surface().as_raw(),
             )
         }
@@ -493,7 +456,7 @@ impl Context {
         let mut surface = self.surface.lock().unwrap();
         if let Some(old) = surface.take() {
             unsafe {
-                self.surface_api.destroy_surface(old.handle, None);
+                self.instance.destroy_surface(old.handle);
             }
         }
         let next = unsafe {
@@ -505,7 +468,7 @@ impl Context {
             )?
         };
         let supported = unsafe {
-            self.surface_api.get_physical_device_surface_support(
+            self.instance.get_physical_device_surface_support(
                 self.physical,
                 self.family,
                 next.handle,
@@ -518,7 +481,7 @@ impl Context {
             }
             other => {
                 unsafe {
-                    self.surface_api.destroy_surface(next.handle, None);
+                    self.instance.destroy_surface(next.handle);
                 }
                 match other {
                     Ok(false) => Err("recreated surface is not supported by selected queue".into()),
@@ -543,15 +506,15 @@ impl Drop for Context {
             if let Some(device) = self.device.take() {
                 let _ = device.device_wait_idle();
                 self.memory.get_mut().unwrap().destroy(&device);
-                device.destroy_device(None);
+                device.destroy_device();
             }
             if let Some(surface) = self.surface.get_mut().unwrap().take() {
-                self.surface_api.destroy_surface(surface.handle, None);
+                self.instance.destroy_surface(surface.handle);
             }
             if let Some((api, messenger)) = self.debug.take() {
-                api.destroy_debug_utils_messenger(messenger, None);
+                api.destroy_debug_utils_messenger(messenger);
             }
-            self.instance.destroy_instance(None);
+            self.instance.destroy_instance();
         }
     }
 }

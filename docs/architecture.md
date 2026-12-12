@@ -197,8 +197,19 @@ theme to describe an input or store a setting:
   device UUID generation, and the bounded UUID-to-slot table. Config reads and
   writes the pad-order INI keys, and the shell provides slot lookup to native
   drivers through their host callback.
+- `deadlib-hid` owns HID discovery, independent handles, reports and descriptors
+  for FSR, RE:Flex, lights and StepManiaX. It has no Cargo dependencies and
+  calls Windows HID, Linux hidraw, macOS IOHID or the FreeBSD base USB library.
+  The MIT-licensed StepManiaX SDK library lives in `deadsync-smx/sdk` so it can
+  use the same transport without a registry patch. The
+  [HID comparison](performance/2026-12-12-native-hid.md) covers discovery,
+  report handling and allocation growth.
 - `deadlib-ble` owns Bluetooth Low Energy discovery, connection setup,
   characteristic notifications, and the unsupported-platform backend.
+  It has no Cargo dependencies and calls WinRT, BlueZ over system D-Bus,
+  or CoreBluetooth directly. Windows 7 and FreeBSD keep Bluetooth disabled.
+  The [BLE comparison](performance/2026-12-12-native-ble.md) covers worker
+  performance, allocation growth and the private BlueZ integration test.
   `deadsync-heart-rate` supplies the service and characteristic UUIDs and
   decodes notifications into lock-free player readings. The shell supplies
   device IDs from the active profiles and controls when discovery runs.
@@ -887,6 +898,11 @@ including the joined sides, active side, and play style. The shell prepares the
 catalog and the joined sides for the selected theme's profile picker. The game
 routes profile confirmation through the theme's available login and startup
 screens.
+
+`deadlib-uuid` generates random v4 IDs for new profiles and judgment palettes.
+`deadsync-profile` owns the fixed namespace and trimming rules for imported
+ITGmania GUIDs. It uses the library's ASCII-folded v5 path so reimports retain
+their identity. See the [UUID compatibility checks and benchmarks](performance/2026-12-12-native-uuid.md).
 
 The game resolves session startup and post-play routes from the optional screen
 roles supplied by each theme. Each mounted theme also declares a session-screen

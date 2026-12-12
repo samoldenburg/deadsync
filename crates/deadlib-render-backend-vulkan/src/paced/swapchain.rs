@@ -4,7 +4,7 @@ use super::{
     context::{Context, Result},
     queue::QueueSync,
 };
-use ash::{khr::swapchain, vk};
+use crate::vk;
 use deadlib_render_core::vulkan_surface_policy as surface_policy;
 use deadlib_render_core::{
     PresentModePolicy,
@@ -147,7 +147,7 @@ pub(super) struct Config {
     pub(super) minimum_images: u32,
     pub(super) maximum_images: u32,
     pub(super) acquire_fence: bool,
-    pub(super) modern_preview: bool,
+    pub(super) modern_present: bool,
 }
 
 fn mode_from_vk(mode: vk::PresentModeKHR) -> Option<Mode> {
@@ -330,7 +330,7 @@ fn choose_config(
         ),
         minimum_images: caps.min_image_count,
         maximum_images: caps.max_image_count,
-        modern_preview: false,
+        modern_present: false,
         acquire_fence: surface_policy::native_fifo_acquire_fence(
             cfg!(target_os = "windows"),
             chosen,
@@ -393,7 +393,6 @@ fn transient_drawable_extent_uses_native_size_or_suspends() {
 
 pub(super) struct Swapchain {
     ctx: Arc<Context>,
-    api: swapchain::Device,
     pub(super) raw: vk::SwapchainKHR,
     pub(super) config: Config,
     pub(super) images: Vec<vk::Image>,
@@ -415,33 +414,31 @@ impl Swapchain {
         old: vk::SwapchainKHR,
     ) -> Result<Option<Self>> {
         let caps = unsafe {
-            ctx.surface_api
+            ctx.instance
                 .get_physical_device_surface_capabilities(ctx.physical, ctx.surface())?
         };
         let Some(size) = drawable_extent(caps, size) else {
             return Ok(None);
         };
         let pairs = unsafe {
-            ctx.surface_api
+            ctx.instance
                 .get_physical_device_surface_formats(ctx.physical, ctx.surface())?
         };
         let modes = unsafe {
-            ctx.surface_api
+            ctx.instance
                 .get_physical_device_surface_present_modes(ctx.physical, ctx.surface())?
         };
         let mut config = choose_config(caps, &pairs, &modes, size, vsync, policy)?;
         let flags = ctx.modern_swapchain_flags()?;
-        config.modern_preview = !flags.is_empty();
-        if config.modern_preview {
-            config.requested_images =
-                deadlib_render_backend_vulkan_preview::interop::preview_image_count(
-                    config.minimum_images,
-                    config.maximum_images,
-                    config.requested_images,
-                );
+        config.modern_present = !flags.is_empty();
+        if config.modern_present {
+            config.requested_images = deadlib_vulkan_wsi::interop::modern_image_count(
+                config.minimum_images,
+                config.maximum_images,
+                config.requested_images,
+            );
         }
 
-        let api = swapchain::Device::new(&ctx.instance, ctx.device());
         let info = vk::SwapchainCreateInfoKHR::default()
             .flags(flags)
             .surface(ctx.surface())
@@ -457,11 +454,10 @@ impl Swapchain {
             .present_mode(config.mode)
             .clipped(true)
             .old_swapchain(old);
-        let raw = unsafe { api.create_swapchain(&info, None)? };
+        let raw = unsafe { ctx.device().create_swapchain(&info)? };
         // Own the handle before other allocations, including on failure.
         let mut sc = Self {
             ctx,
-            api,
             raw,
             config,
             images: Vec::new(),
@@ -471,14 +467,14 @@ impl Swapchain {
             tracker: FrameTracker::new(0),
             poisoned: false,
         };
-        sc.images = unsafe { sc.api.get_swapchain_images(raw)? };
+        sc.images = unsafe { sc.ctx.device().get_swapchain_images(raw)? };
         if sc.images.len() < config.requested_images as usize {
             return Err("driver allocated too few swapchain images".into());
         }
         // Overlap one CPU frame and one GPU frame without using every WSI
         // image as a GPU submission slot. Two slots avoid the long waits
         // seen with a single slot under dynamic texture/video workloads.
-        let slot_count = if config.modern_preview {
+        let slot_count = if config.modern_present {
             sc.images.len().min(2)
         } else {
             sc.images.len()
@@ -490,18 +486,18 @@ impl Swapchain {
             sc.acquire.push(unsafe {
                 sc.ctx
                     .device()
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default())?
             });
         }
         for _ in &sc.images {
             sc.present.push(Vec::with_capacity(2));
-            // Preview allocates ordinary and split-submit semaphores up front.
-            if config.modern_preview {
+            // Allocate ordinary and split-submit semaphores up front.
+            if config.modern_present {
                 for _ in 0..2 {
                     let semaphore = unsafe {
                         sc.ctx
                             .device()
-                            .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
+                            .create_semaphore(&vk::SemaphoreCreateInfo::default())?
                     };
                     sc.present.last_mut().unwrap().push(semaphore);
                 }
@@ -511,11 +507,11 @@ impl Swapchain {
             sc.fifo_fence = unsafe {
                 sc.ctx
                     .device()
-                    .create_fence(&vk::FenceCreateInfo::default(), None)?
+                    .create_fence(&vk::FenceCreateInfo::default())?
             };
         }
         println!(
-            "native-wsi swapchain mode={:?} format={:?} extent={}x{} min={} max={} requested={} actual={} fifo_fence={} preview_requested={} preview_modern={} slots={}",
+            "native-wsi swapchain mode={:?} format={:?} extent={}x{} min={} max={} requested={} actual={} fifo_fence={} modern_present={} slots={}",
             config.mode,
             config.format,
             size.width,
@@ -525,8 +521,7 @@ impl Swapchain {
             config.requested_images,
             sc.images.len(),
             config.acquire_fence,
-            sc.ctx.preview_requested,
-            config.modern_preview,
+            config.modern_present,
             slot_count
         );
         Ok(Some(sc))
@@ -547,7 +542,7 @@ impl Swapchain {
         // Both the submission which consumed the semaphore and the command
         // buffers associated with this acquire slot have retired.
         let result = unsafe {
-            self.api.acquire_next_image(
+            self.ctx.device().acquire_next_image(
                 self.raw,
                 ACQUIRE_TIMEOUT_NS,
                 self.acquire[slot],
@@ -620,7 +615,7 @@ impl Swapchain {
             pool.push(unsafe {
                 self.ctx
                     .device()
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default())?
             });
         }
         let signal = pool[active.submissions];
@@ -651,7 +646,7 @@ impl Swapchain {
         // WSI semaphores are reused only when the SAME image is acquired
         // again, which proves the presentation engine consumed the waits.
         // The active-frame bookkeeping was reset before the call, as in HAL.
-        match unsafe { self.api.queue_present(self.ctx.queue, &info) } {
+        match unsafe { self.ctx.device().queue_present(self.ctx.queue, &info) } {
             Ok(false) => Ok(PresentOutcome::Presented),
             Ok(true) => Ok(PresentOutcome::Suboptimal),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -678,17 +673,17 @@ impl Drop for Swapchain {
             // Swapchain dependent views/framebuffers belong to the caller
             // and must have been destroyed before this owner is dropped.
             if self.fifo_fence != vk::Fence::null() {
-                device.destroy_fence(self.fifo_fence, None);
+                device.destroy_fence(self.fifo_fence);
             }
             for sem in self.acquire.drain(..) {
-                device.destroy_semaphore(sem, None);
+                device.destroy_semaphore(sem);
             }
             for pool in self.present.drain(..) {
                 for sem in pool {
-                    device.destroy_semaphore(sem, None);
+                    device.destroy_semaphore(sem);
                 }
             }
-            self.api.destroy_swapchain(self.raw, None);
+            self.ctx.device().destroy_swapchain(self.raw);
         }
     }
 }

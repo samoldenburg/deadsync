@@ -287,6 +287,7 @@ impl Strings {
     }
 
     #[cold]
+    #[inline(never)]
     fn try_add_growing(&mut self, bytes: ByteString) -> Result<StringId, Error> {
         let len = self.buckets.len();
         let size = len.checked_mul(2).ok_or_else(Error::memory)?.max(16);
@@ -317,6 +318,7 @@ impl Strings {
     fn intern(&mut self, bytes: &[u8]) -> StringId {
         self.try_intern(bytes).expect("allocate Lua string")
     }
+    #[inline(never)]
     fn try_intern(&mut self, bytes: &[u8]) -> Result<StringId, Error> {
         let hash = Self::hash(bytes);
         match self.probe(bytes, hash) {
@@ -324,12 +326,20 @@ impl Strings {
                 self.bytes.preserve_new_reference(id.0);
                 Ok(id)
             }
-            Err(vacant) => {
-                let (string, growth) = Self::copy_bytes(&self.bytes, &mut self.short, bytes, hash)?;
-                self.bytes.note_alloc(growth);
-                self.try_add(string, vacant)
-            }
+            Err(vacant) => self.try_intern_miss(bytes, hash, vacant),
         }
+    }
+
+    #[inline(never)]
+    fn try_intern_miss(
+        &mut self,
+        bytes: &[u8],
+        hash: usize,
+        vacant: usize,
+    ) -> Result<StringId, Error> {
+        let (string, growth) = Self::copy_bytes(&self.bytes, &mut self.short, bytes, hash)?;
+        self.bytes.note_alloc(growth);
+        self.try_add(string, vacant)
     }
     fn copy_bytes(
         arena: &Arena<ByteString>,
@@ -1723,6 +1733,31 @@ impl Vm {
             .map_err(|_| self.memory_failure())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn bind_program_upvalue_names(
+        &mut self,
+        program: &Program,
+        memory: &Memory,
+    ) -> Result<Buffer<Buffer<StringId>>, Error> {
+        let mut upvalue_names = Buffer::new_in(memory.clone());
+        upvalue_names.try_reserve_exact(program.data.prototypes.len())?;
+        for prototype in &program.data.prototypes {
+            let defined_names = prototype.debug.upvalue_names();
+            let mut names = Buffer::new_in(memory.clone());
+            names.try_reserve_exact(defined_names.len())?;
+            for name in defined_names {
+                let Value::String(id) = self.try_intern(prototype.debug.name(name))? else {
+                    unreachable!()
+                };
+                names.push(id);
+            }
+            upvalue_names.push(names);
+        }
+        Ok(upvalue_names)
+    }
+
+    #[inline(never)]
     fn bind_prebuilt_program(
         &mut self,
         program: &Program,
@@ -1738,30 +1773,20 @@ impl Vm {
             .unwrap_or_else(|| Buffer::new_in(memory.clone()));
         constants.try_reserve_exact(bound.len())?;
         constants.extend_from_slice(bound);
-        let mut upvalue_names = Buffer::new_in(memory.clone());
         let has_names = program
             .data
             .prototypes
             .iter()
             .any(|prototype| !prototype.debug.upvalue_names().is_empty());
-        if has_names {
-            upvalue_names.try_reserve_exact(program.data.prototypes.len())?;
-            for prototype in &program.data.prototypes {
-                let defined_names = prototype.debug.upvalue_names();
-                let mut names = Buffer::new_in(memory.clone());
-                names.try_reserve_exact(defined_names.len())?;
-                for name in defined_names {
-                    let Value::String(id) = self.try_intern(prototype.debug.name(name))? else {
-                        unreachable!()
-                    };
-                    names.push(id);
-                }
-                upvalue_names.push(names);
-            }
-        }
+        let upvalue_names = if has_names {
+            self.bind_program_upvalue_names(program, &memory)?
+        } else {
+            Buffer::new_in(memory.clone())
+        };
         self.publish_loaded_program(program, memory, budget, constants, upvalue_names)
     }
 
+    #[inline(never)]
     fn bind_new_program(&mut self, program: &Program) -> Result<FunctionId, Error> {
         let memory = self.programs.memory().clone();
         let budget = memory.reserve_external(|| program.heap_bytes())?;
@@ -1772,15 +1797,11 @@ impl Vm {
             .unwrap_or_else(|| Buffer::new_in(memory.clone()));
         constants.try_reserve_exact(program.data.bound_constant_count)?;
         // An empty name table represents a program without any named captures.
-        let mut upvalue_names = Buffer::new_in(memory.clone());
         let has_names = program
             .data
             .prototypes
             .iter()
             .any(|prototype| !prototype.debug.upvalue_names().is_empty());
-        if has_names {
-            upvalue_names.try_reserve_exact(program.data.prototypes.len())?;
-        }
         for (index, prototype) in program.data.prototypes.iter().enumerate() {
             if !prototype
                 .shared_owner()
@@ -1795,23 +1816,17 @@ impl Vm {
                     }
                 }
             }
-            if has_names {
-                let defined_names = prototype.debug.upvalue_names();
-                let mut names = Buffer::new_in(memory.clone());
-                names.try_reserve_exact(defined_names.len())?;
-                for name in defined_names {
-                    let Value::String(id) = self.try_intern(prototype.debug.name(name))? else {
-                        unreachable!()
-                    };
-                    names.push(id);
-                }
-                upvalue_names.push(names);
-            }
         }
+        let upvalue_names = if has_names {
+            self.bind_program_upvalue_names(program, &memory)?
+        } else {
+            Buffer::new_in(memory.clone())
+        };
         debug_assert_eq!(constants.len(), program.data.bound_constant_count);
         self.publish_loaded_program(program, memory, budget, constants, upvalue_names)
     }
 
+    #[inline(never)]
     fn publish_loaded_program(
         &mut self,
         program: &Program,
@@ -2066,7 +2081,6 @@ impl Vm {
     // ordinary numeric insertion extent. A hole followed by another live
     // value retains ordinary hash placement and migration. Native table
     // ordering, custom allocators and memory budgets use the original path.
-    #[cold]
     #[inline(never)]
     fn compatibility_arguments(&mut self, start: usize, count: usize) -> Result<TableId, Error> {
         let prefix = if !self.lua51_table_order && self.tables.memory().uses_global_allocator() {
@@ -2193,6 +2207,20 @@ impl Vm {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn preserve_tail_hook_scratch(&mut self, arguments: std::ops::Range<usize>, scratch: usize) {
+        // A suspended host hook can observe the old scratch slots when popped.
+        self.registers.resize(scratch + arguments.len(), Value::Nil);
+        self.registers.copy_within(arguments, scratch);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rotate_tail_varargs(&mut self, start: usize, end: usize, extras: usize) {
+        self.registers[start..end].rotate_right(extras);
+    }
+
     fn tail_frame(&mut self, function: FunctionId, call: usize, count: usize) -> Result<(), Error> {
         let frame = *self.frames.last().expect("tail call has an active frame");
         let closure = &self.functions[slot_index(function.0)];
@@ -2209,19 +2237,19 @@ impl Vm {
         let scratch = self.registers.len().max(end);
         // Keep the same register capacity and collector accounting as frame setup.
         self.reserve_registers(scratch + count)?;
-        self.close_upvalues(frame.base);
+        if !self.open_upvalues.is_empty() {
+            self.close_upvalues(frame.base);
+        }
         let arguments = call + 1..call + 1 + count;
         if self.hooks.popped.is_empty() {
             self.registers.resize(scratch, Value::Nil);
         } else {
-            // A suspended host hook can observe the old scratch slots when popped.
-            self.registers.resize(scratch + count, Value::Nil);
-            self.registers.copy_within(arguments.clone(), scratch);
+            self.preserve_tail_hook_scratch(arguments.clone(), scratch);
         }
         let argument_end = frame.stack_start + count;
         self.registers.copy_within(arguments, frame.stack_start);
-        if extras != 0 {
-            self.registers[frame.stack_start..argument_end].rotate_right(extras);
+        if extras != 0 && params != 0 {
+            self.rotate_tail_varargs(frame.stack_start, argument_end, extras);
         }
         self.registers[argument_end..end].fill(Value::Nil);
         self.truncate_registers(end);

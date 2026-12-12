@@ -1528,8 +1528,13 @@ fn parse_function_commands(
             cursor = eq + 1;
             continue;
         };
-        if let Some(cmd) =
-            parse_self_chain_commands_scoped(&block[body_start..end_idx], command_context, &scope)
+        if let Some(receiver) = actor_parameter(&block[param_open + 1..param_close])
+            && let Some(cmd) = parse_actor_chain_commands_scoped(
+                &block[body_start..end_idx],
+                receiver,
+                command_context,
+                &scope,
+            )
         {
             commands.insert(key.to_ascii_lowercase(), cmd);
         }
@@ -1610,7 +1615,17 @@ fn resolve_command_expr(
     }
     if let Some(function) = get_ascii_lowercase(&command_context.functions, value) {
         return Some(
-            parse_self_chain_commands_scoped(&function.body, command_context, &HashMap::new())
+            function
+                .params
+                .first()
+                .and_then(|receiver| {
+                    parse_actor_chain_commands_scoped(
+                        &function.body,
+                        receiver,
+                        command_context,
+                        &HashMap::new(),
+                    )
+                })
                 .unwrap_or_default(),
         );
     }
@@ -1653,10 +1668,16 @@ fn resolve_lua_function_command(value: &str, context: &CommandContext) -> Option
         return None;
     }
     let param_close = find_matching(value, rhs, '(', ')')?;
+    let receiver = actor_parameter(&value[rhs + 1..param_close])?;
     let body_start = param_close + 1;
     let end_idx = find_function_end(value, body_start)?;
-    parse_self_chain_commands_scoped(&value[body_start..end_idx], context, &HashMap::new())
-        .or_else(|| Some(String::new()))
+    parse_actor_chain_commands_scoped(
+        &value[body_start..end_idx],
+        receiver,
+        context,
+        &HashMap::new(),
+    )
+    .or_else(|| Some(String::new()))
 }
 
 fn resolve_helper_command(value: &str, context: &CommandContext) -> Option<String> {
@@ -1675,11 +1696,11 @@ fn resolve_helper_command(value: &str, context: &CommandContext) -> Option<Strin
             )
         })
         .collect::<HashMap<_, _>>();
-    let Some(body) = return_function_body(&function.body) else {
+    let Some((receiver, body)) = return_function_body(&function.body) else {
         return Some(String::new());
     };
     let body = resolve_lua_conditionals(body, &scope);
-    Some(parse_self_chain_commands_scoped(&body, context, &scope).unwrap_or_default())
+    Some(parse_actor_chain_commands_scoped(&body, receiver, context, &scope).unwrap_or_default())
 }
 
 impl CommandContext {
@@ -1783,7 +1804,17 @@ fn has_command_suffix(key: &str) -> bool {
         .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"command"))
 }
 
-fn return_function_body(body: &str) -> Option<&str> {
+fn actor_parameter(params: &str) -> Option<&str> {
+    let receiver = params.split(',').next()?.trim();
+    (receiver
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && receiver.bytes().all(is_lua_ident))
+    .then_some(receiver)
+}
+
+fn return_function_body(body: &str) -> Option<(&str, &str)> {
     let return_idx = body.find("return")?;
     let mut cursor = return_idx + "return".len();
     cursor = skip_ws(body, cursor);
@@ -1798,13 +1829,15 @@ fn return_function_body(body: &str) -> Option<&str> {
         return None;
     }
     let params_close = find_matching(body, cursor, '(', ')')?;
+    let receiver = actor_parameter(&body[cursor + 1..params_close])?;
     let body_start = params_close + 1;
     let body_end = find_function_end(body, body_start)?;
-    Some(&body[body_start..body_end])
+    Some((receiver, &body[body_start..body_end]))
 }
 
-fn parse_self_chain_commands_scoped(
+fn parse_actor_chain_commands_scoped(
     body: &str,
+    receiver: &str,
     context: &CommandContext,
     scope: &HashMap<String, String>,
 ) -> Option<String> {
@@ -1818,8 +1851,7 @@ fn parse_self_chain_commands_scoped(
     let mut out = String::new();
     let mut cursor = 0usize;
     let mut read_aux = false;
-    while let Some(rel) = body[cursor..].find("self:") {
-        let mut name_start = cursor + rel + 5;
+    while let Some(mut name_start) = find_actor_method(body, cursor, receiver) {
         loop {
             let Some((name, args, next)) = parse_lua_method_call(body, name_start) else {
                 cursor = name_start;
@@ -1847,13 +1879,48 @@ fn parse_self_chain_commands_scoped(
 
             let chain = skip_ws(body, next);
             if body.as_bytes().get(chain).is_some_and(|b| *b == b':') {
-                name_start = chain + 1;
+                name_start = skip_ws(body, chain + 1);
                 continue;
             }
             break;
         }
     }
     (!out.is_empty() || read_aux).then_some(out)
+}
+
+fn find_actor_method(body: &str, mut cursor: usize, receiver: &str) -> Option<usize> {
+    let bytes = body.as_bytes();
+    while cursor < bytes.len() {
+        if matches!(bytes[cursor], b'\'' | b'"') {
+            let quote = bytes[cursor];
+            cursor += 1;
+            while cursor < bytes.len() {
+                if bytes[cursor] == b'\\' {
+                    cursor += 2;
+                    continue;
+                }
+                let end = bytes[cursor] == quote;
+                cursor += 1;
+                if end {
+                    break;
+                }
+            }
+            continue;
+        }
+        if bytes[cursor..].starts_with(receiver.as_bytes())
+            && token_boundary(bytes, cursor, receiver.len())
+            && !cursor
+                .checked_sub(1)
+                .is_some_and(|prev| matches!(bytes[prev], b'.' | b':'))
+        {
+            let colon = skip_ws(body, cursor + receiver.len());
+            if bytes.get(colon) == Some(&b':') {
+                return Some(skip_ws(body, colon + 1));
+            }
+        }
+        cursor += 1;
+    }
+    None
 }
 
 fn parse_lua_method_call(body: &str, name_start: usize) -> Option<(&str, ItgCallArgs<'_>, usize)> {
@@ -1996,12 +2063,75 @@ fn find_lua_if_close(content: &str, mut cursor: usize) -> Option<(Option<usize>,
 }
 
 fn eval_lua_condition(condition: &str, scope: &HashMap<String, String>) -> Option<bool> {
+    eval_lua_condition_inner(condition, scope, 0)
+}
+
+/// Find operators only outside string literals and nested expressions. In
+/// particular, a button comparison followed by "or button == ..." must not
+/// be consumed as one quoted comparison value.
+fn condition_operator(condition: &str, operator: &str, keyword: bool) -> Option<usize> {
+    let bytes = condition.as_bytes();
+    let mut cursor = 0;
+    let mut depth = 0usize;
+    let mut quote = 0;
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if quote != 0 {
+            if byte == b'\\' {
+                cursor += 2;
+                continue;
+            }
+            if byte == quote {
+                quote = 0;
+            }
+        } else {
+            if depth == 0
+                && bytes[cursor..].starts_with(operator.as_bytes())
+                && (!keyword || token_boundary(bytes, cursor, operator.len()))
+            {
+                return Some(cursor);
+            }
+            match byte {
+                b'\'' | b'"' => quote = byte,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn eval_lua_condition_inner(
+    condition: &str,
+    scope: &HashMap<String, String>,
+    depth: usize,
+) -> Option<bool> {
+    if depth > 32 {
+        return None;
+    }
     let condition = condition.trim();
+    let eval = |term| eval_lua_condition_inner(term, scope, depth + 1);
+    if let Some(group) = condition.strip_prefix('(')
+        && condition_operator(group, ")", false) == Some(group.len().saturating_sub(1))
+    {
+        return eval(&group[..group.len() - 1]);
+    }
+    // Lua's and binds more tightly than or; both short-circuit. Keep unknown
+    // operands unknown rather than choosing an unsupported callback branch.
+    if let Some(pos) = condition_operator(condition, "or", true) {
+        return Some(eval(&condition[..pos])? || eval(&condition[pos + 2..])?);
+    }
+    if let Some(pos) = condition_operator(condition, "and", true) {
+        return Some(eval(&condition[..pos])? && eval(&condition[pos + 3..])?);
+    }
     if let Some(rest) = condition.strip_prefix("not ") {
-        return eval_lua_condition(rest, scope).map(|value| !value);
+        return eval(rest).map(|value| !value);
     }
     for (operator, equal) in [("==", true), ("~=", false)] {
-        if let Some((left, right)) = condition.split_once(operator) {
+        if let Some(pos) = condition_operator(condition, operator, false) {
+            let (left, right) = (&condition[..pos], &condition[pos + operator.len()..]);
             let value = |term: &str| {
                 if split_lua_call(term.trim()).is_some_and(|(name, mut args)| {
                     name == "ProductFamily" && args.next().is_none()
@@ -2256,6 +2386,71 @@ return Def.Sprite {
     }
 
     #[test]
+    fn starspark_spark_rotation_uses_combined_button_condition() {
+        let script = r#"
+local button = Var "Button"
+return Def.ActorFrame {
+    Def.Sprite {
+        Texture="spark 4x4.png";
+        InitCommand=function(self)
+            self:zoom(1.2):effectclock("timer"):SetAllStateDelays(0.05)
+            if button == "Left" or button == "Right" then
+                self:rotationz(90)
+            end
+        end;
+    },
+}
+"#;
+        for (button, rotation) in [
+            ("Left", true),
+            ("Down", false),
+            ("Up", false),
+            ("Right", true),
+        ] {
+            let decl =
+                parse_actor_for_button(script, &noteskin_itg::IniData::default(), Some(button));
+            let command = &decl.sprites[0].commands["initcommand"];
+            assert_eq!(
+                command.contains("rotationz,90"),
+                rotation,
+                "{button}: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn lua_condition_boolean_operators_respect_precedence_quotes_and_short_circuit() {
+        let scope = HashMap::from([
+            ("button".into(), "\"Left\"".into()),
+            ("label".into(), "\"a or b and c\"".into()),
+        ]);
+        for (condition, expected) in [
+            (
+                r#"button == "Left" or button == "Right" and false"#,
+                Some(true),
+            ),
+            (
+                r#"(button == "Left" or button == "Right") and false"#,
+                Some(false),
+            ),
+            (r#"button == "Left" or unsupported()"#, Some(true)),
+            (r#"button == "Right" and unsupported()"#, Some(false)),
+            (r#"button == "Right" or unsupported()"#, None),
+            (r#"label == "a or b and c""#, Some(true)),
+            (
+                r#"not (button == "Left" or button == "Right")"#,
+                Some(false),
+            ),
+        ] {
+            assert_eq!(
+                eval_lua_condition(condition, &scope),
+                expected,
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
     fn pump_receptor_conditions_follow_button_and_steps_type() {
         let center_condition = "Var \"Button\" == \"Center\" and \
             GAMESTATE:GetCurrentStyle():GetStepsType() ~= 'StepsType_Pump_Halfdouble'";
@@ -2335,12 +2530,50 @@ return Def.ActorFrame {
 
     #[test]
     fn self_chain_commands_append_in_call_order() {
-        let commands = parse_self_chain_commands_scoped(
+        let commands = parse_actor_chain_commands_scoped(
             "self:zoom(1):xy(2,3):stoptweening()",
+            "self",
             &CommandContext::default(),
             &HashMap::new(),
         );
         assert_eq!(commands.as_deref(), Some("zoom,1;xy,2,3;stoptweening"));
+    }
+
+    #[test]
+    fn actor_callbacks_use_the_declared_receiver_instead_of_self() {
+        let content = r#"
+local function press(player)
+    return function(receptor) receptor:finishtweening():zoom(0.9):sleep(1/60):linear(4/60):zoom(1) end
+end
+local function reset(sprite)
+    sprite:setstate(0)
+end
+return Def.Sprite {
+    Texture="Receptor 3x1.png";
+    OnCommand=function(s) s:animate(false):setstate(2) end;
+    PressCommand=press(player);
+    LiftCommand=reset;
+}
+"#;
+        let decl = parse_actor_decl(content, &noteskin_itg::IniData::default());
+        let commands = &decl.sprites[0].commands;
+        assert_eq!(commands["oncommand"], "animate,false;setstate,2");
+        assert_eq!(commands["liftcommand"], "setstate,0");
+        let press = &commands["presscommand"];
+        assert!(
+            press.starts_with("finishtweening;zoom,0.9;sleep,"),
+            "{press}"
+        );
+        assert!(press.ends_with(";zoom,1"), "{press}");
+        assert_eq!(
+            parse_actor_chain_commands_scoped(
+                r#"other_actor:zoom(4); Trace("this_actor:zoom(6)"); this_actor:zoom(0.9); that_this_actor:zoom(5)"#,
+                "this_actor",
+                &CommandContext::default(),
+                &HashMap::new(),
+            ).as_deref(),
+            Some("zoom,0.9"),
+        );
     }
 
     #[test]

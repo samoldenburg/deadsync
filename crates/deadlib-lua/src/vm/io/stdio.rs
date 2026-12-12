@@ -47,13 +47,31 @@ pub(super) use windows::{is_terminal, read as read_raw, write as write_raw};
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use std::ffi::{c_int, c_void};
+    use std::ffi::{c_char, c_int, c_void};
     unsafe extern "C" {
         #[link_name = "read"]
         fn read_fd(fd: c_int, output: *mut c_void, length: usize) -> isize;
         #[link_name = "write"]
         fn write_fd(fd: c_int, input: *const c_void, length: usize) -> isize;
         fn isatty(fd: c_int) -> c_int;
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
+        fn close(fd: c_int) -> c_int;
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
+        fn fstat64(fd: c_int, output: *mut c_void) -> c_int;
     }
     pub(in crate::vm::io) fn is_terminal(kind: usize) -> bool {
         // SAFETY: the known standard descriptor is only queried, never owned.
@@ -70,6 +88,173 @@ mod unix {
             )
         };
         result(count)
+    }
+
+    /// An open regular file verified to be within the direct-file size window.
+    pub(in crate::vm) struct OpenRegularFile {
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
+        fd: c_int,
+        #[cfg(not(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        )))]
+        file: std::fs::File,
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
+    impl Drop for OpenRegularFile {
+        fn drop(&mut self) {
+            // SAFETY: `self.fd` is an open descriptor owned exclusively here.
+            unsafe {
+                close(self.fd);
+            }
+        }
+    }
+
+    /// Open a regular file by NUL-terminated path and check that its size lies
+    /// within `min..=max` bytes without allocating any read buffer yet.
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
+    #[inline(never)]
+    pub(in crate::vm) fn open_small_regular_file(
+        cpath: &[u8],
+        min: usize,
+        max: usize,
+    ) -> Option<(OpenRegularFile, usize)> {
+        debug_assert!(cpath.last() == Some(&0));
+        // Linux x86/x86_64 glibc ABI constants verified against sys/stat.h and fcntl.h:
+        // O_RDONLY=0, O_CLOEXEC=0x80000, S_IFMT=0o170000, S_IFREG=0o100000.
+        const O_RDONLY: c_int = 0;
+        const O_CLOEXEC: c_int = 0x80000;
+        const S_IFMT: u32 = 0o170000;
+        const S_IFREG: u32 = 0o100000;
+        // SAFETY: `cpath` is NUL-terminated; O_RDONLY takes no mode argument.
+        let fd = unsafe { open(cpath.as_ptr().cast::<c_char>(), O_RDONLY | O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let open_file = OpenRegularFile { fd };
+        // Public Linux/glibc stat64 ABI:
+        // x86_64: sizeof=144, st_mode(u32)@24, st_size(i64)@48.
+        // i686:   sizeof=96,  st_mode(u32)@16, st_size(i64)@44.
+        #[repr(C, align(8))]
+        struct Stat([u8; 144]);
+        let mut stat = Stat([0; 144]);
+        // SAFETY: aligned buffer covers both x86_64 and i686 stat64 layouts.
+        if unsafe { fstat64(fd, stat.0.as_mut_ptr().cast()) } != 0 {
+            return None;
+        }
+        let (mode_off, size_off) = if size_of::<usize>() == 8 {
+            (24, 48)
+        } else {
+            (16, 44)
+        };
+        let mode = u32::from_ne_bytes(stat.0[mode_off..mode_off + 4].try_into().unwrap());
+        let size = i64::from_ne_bytes(stat.0[size_off..size_off + 8].try_into().unwrap());
+        if (mode & S_IFMT) != S_IFREG || size < min as i64 || size > max as i64 {
+            return None;
+        }
+        Some((open_file, size as usize))
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86", target_arch = "x86_64")
+    )))]
+    #[inline(never)]
+    pub(in crate::vm) fn open_small_regular_file(
+        cpath: &[u8],
+        min: usize,
+        max: usize,
+    ) -> Option<(OpenRegularFile, usize)> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        debug_assert!(cpath.last() == Some(&0));
+        let file = std::fs::File::open(OsStr::from_bytes(&cpath[..cpath.len() - 1])).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || !(min as u64..=max as u64).contains(&meta.len()) {
+            return None;
+        }
+        let size = meta.len() as usize;
+        Some((OpenRegularFile { file }, size))
+    }
+
+    /// Read an already-opened regular file completely into `out` (`out.len() > max`)
+    /// and close it. Returns `None` on I/O error or if actual bytes lie outside `min..=max`.
+    #[inline(never)]
+    pub(in crate::vm) fn read_opened_regular_file(
+        file: OpenRegularFile,
+        min: usize,
+        max: usize,
+        out: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Option<usize> {
+        debug_assert!(out.len() > max);
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
+        let fd = file.fd;
+        #[cfg(not(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        )))]
+        let fd = {
+            use std::os::fd::AsRawFd;
+            file.file.as_raw_fd()
+        };
+        let mut filled = 0usize;
+        loop {
+            let chunk = &mut out[filled..];
+            // SAFETY: `fd` is open and `chunk` is exclusive writable storage.
+            let n = unsafe {
+                read_fd(
+                    fd,
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len().min(isize::MAX as usize),
+                )
+            };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                #[cfg(all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "x86", target_arch = "x86_64")
+                ))]
+                let interrupted = io::Error::last_os_error().raw_os_error() == Some(4);
+                #[cfg(not(all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "x86", target_arch = "x86_64")
+                )))]
+                let interrupted = io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+                if interrupted {
+                    continue;
+                }
+                return None;
+            }
+            filled += n as usize;
+            if filled > max {
+                return None;
+            }
+        }
+        (filled >= min).then_some(filled)
     }
     pub(in crate::vm::io) fn write(kind: usize, bytes: &[u8]) -> io::Result<usize> {
         // SAFETY: kind is stdout/stderr; bytes stays live for the call. The
@@ -93,6 +278,10 @@ mod unix {
 }
 #[cfg(unix)]
 pub(super) use unix::{is_terminal, read as read_raw, write as write_raw};
+#[cfg(unix)]
+pub(in crate::vm) use unix::{
+    OpenRegularFile, open_small_regular_file, read_opened_regular_file,
+};
 
 #[cfg(not(any(unix, windows)))]
 pub(super) fn is_terminal(_: usize) -> bool {
