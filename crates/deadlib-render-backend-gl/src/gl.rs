@@ -80,6 +80,12 @@ table! { Framebuffers { pub float_texture: bool, }
     renderbuffer_storage: "glRenderbufferStorage"(u32,u32,i32,i32);
     framebuffer_renderbuffer: "glFramebufferRenderbuffer"(u32,u32,u32,u32);
 }
+table! { UniformBlocks {}
+    index: "glGetUniformBlockIndex"(u32,*const c_char) -> u32;
+    bind: "glUniformBlockBinding"(u32,u32,u32);
+    bind_base: "glBindBufferBase"(u32,u32,u32);
+    bind_range: "glBindBufferRange"(u32,u32,u32,isize,isize);
+}
 table! { Timers {}
     get_query: "glGetQueryiv"(u32,u32,*mut i32);
     gen_queries: "glGenQueries"(i32,*mut u32);
@@ -94,6 +100,7 @@ table! { Gl {
     pub modern: Option<Modern>,
     pub fb: Option<Framebuffers>,
     pub timers: Option<Timers>,
+    pub blocks: Option<UniformBlocks>,
 }
     get_string: "glGetString"(u32) -> *const c_char;
     get_integer: "glGetIntegerv"(u32,*mut i32);
@@ -114,6 +121,7 @@ table! { Gl {
     delete_textures: "glDeleteTextures"(i32,*const u32);
     bind_texture: "glBindTexture"(u32,u32);
     texture_parameter: "glTexParameteri"(u32,u32,i32);
+    texture_parameter_f: "glTexParameterf"(u32,u32,f32);
     tex_sub_image_2d: "glTexSubImage2D"(u32,i32,i32,i32,i32,i32,u32,u32,*const c_void);
     tex_image_2d: "glTexImage2D"(u32,i32,i32,i32,i32,i32,u32,u32,*const c_void);
     pixel_store: "glPixelStorei"(u32,i32);
@@ -222,7 +230,12 @@ impl Gl {
         } else {
             None
         };
-        unsafe { Self::resolve(&mut resolve, profile, modern, fb, timers) }
+        let blocks = if modern.is_some() {
+            unsafe { UniformBlocks::resolve(&mut resolve) }.ok()
+        } else {
+            None
+        };
+        unsafe { Self::resolve(&mut resolve, profile, modern, fb, timers, blocks) }
     }
     pub fn modern(&self) -> &Modern {
         self.modern.as_ref().expect("instanced GL profile")
@@ -300,6 +313,11 @@ pub(crate) const LINEAR: i32 = 0x2601;
 pub(crate) const REPEAT: i32 = 0x2901;
 pub(crate) const BASE_LEVEL: u32 = 0x813C;
 pub(crate) const MAX_LEVEL: u32 = 0x813D;
+pub(crate) const LINEAR_MIPMAP_LINEAR: i32 = 0x2703;
+pub(crate) const TEXTURE_LOD_BIAS: u32 = 0x8501;
+pub(crate) const UNIFORM_BUFFER: u32 = 0x8A11;
+pub(crate) const UNIFORM_BUFFER_OFFSET_ALIGNMENT: u32 = 0x8A34;
+pub(crate) const INVALID_INDEX: u32 = u32::MAX;
 pub(crate) const LUMINANCE: u32 = 0x1909;
 pub(crate) const R8: i32 = 0x8229;
 pub(crate) const RED: u32 = 0x1903;

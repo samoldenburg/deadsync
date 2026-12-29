@@ -146,6 +146,21 @@ pub(super) fn cursor(s: &mut Server) {
         }
     }
 }
+/// The hovered window, when the application wants mouse events and the
+/// pointer is over its content rather than the drawn frame.
+unsafe fn mouse_target<'a>(s: &Server) -> Option<&'a Window> {
+    if s.strip != 0 || !crate::event::mouse_events() {
+        return None;
+    }
+    unsafe { s.hover.as_ref() }
+}
+/// `x` and `y` are surface coordinates in 1/256.
+unsafe fn moved(s: &Server, x: i32, y: i32) {
+    if let Some(w) = unsafe { mouse_target(s) } {
+        let physical = |v: i32| i64::from(v) * i64::from(w.scale) / (256 * 120);
+        unsafe { dw_event(w.rust, MOUSE_MOVE, physical(x), physical(y), null()) };
+    }
+}
 unsafe extern "C" fn enter(s: *mut Server, _: Ptr, serial: u32, surface: Ptr, x: i32, y: i32) {
     unsafe {
         let s = &mut *s;
@@ -166,6 +181,7 @@ unsafe extern "C" fn enter(s: *mut Server, _: Ptr, serial: u32, surface: Ptr, x:
             }
         }
         cursor(s);
+        moved(s, x, y);
     }
 }
 unsafe extern "C" fn leave(s: *mut Server, _: Ptr, _: u32, _: Ptr) {
@@ -177,16 +193,32 @@ unsafe extern "C" fn motion(s: *mut Server, _: Ptr, _: u32, x: i32, y: i32) {
     unsafe {
         (*s).mouse_x = x / 256;
         (*s).mouse_y = y / 256;
+        moved(&*s, x, y);
     }
 }
 unsafe extern "C" fn button(s: *mut Server, _: Ptr, serial: u32, time: u32, b: u32, state: u32) {
-    if state != 0 {
-        unsafe {
+    unsafe {
+        // BTN_LEFT
+        if b == 0x110
+            && let Some(w) = mouse_target(&*s)
+        {
+            dw_event(w.rust, MOUSE_BUTTON, (state != 0).into(), 0, null());
+        }
+        if state != 0 {
             frame::click(&*s, serial, time, b);
         }
     }
 }
-unsafe extern "C" fn axis(_: Ptr, _: Ptr, _: u32, _: u32, _: i32) {}
+unsafe extern "C" fn axis(s: *mut Server, _: Ptr, _: u32, axis: u32, value: i32) {
+    // Vertical only. Compositors send about 15 surface units a notch, in
+    // 1/256, positive toward the user.
+    if axis == 0
+        && let Some(w) = unsafe { mouse_target(&*s) }
+    {
+        let notches = -i64::from(value) * 120 / (256 * 15);
+        unsafe { dw_event(w.rust, MOUSE_WHEEL, notches, 0, null()) };
+    }
+}
 static POINTER: Listener<5> =
     Listener([enter as _, leave as _, motion as _, button as _, axis as _]);
 unsafe extern "C" fn capabilities(ptr: *mut Server, p: Ptr, caps: u32) {

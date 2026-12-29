@@ -570,7 +570,7 @@ const fn screen_entry_runtime_views(screen: CurrentScreen) -> u8 {
     }
 }
 
-fn song_lua_seed() -> u32 {
+pub(crate) fn song_lua_seed() -> u32 {
     // Match native ITGmania's wall-time seed, resolved once per load so all
     // compilation probes and retries use the same random stream.
     std::time::SystemTime::now()
@@ -579,11 +579,11 @@ fn song_lua_seed() -> u32 {
         .as_secs() as u32
 }
 
-fn gameplay_viewport(metrics: Metrics) -> GameplayViewport {
+pub(crate) fn gameplay_viewport(metrics: Metrics) -> GameplayViewport {
     GameplayViewport::new(metrics.right - metrics.left, metrics.top - metrics.bottom)
 }
 
-fn gameplay_session() -> GameplaySession {
+pub(crate) fn gameplay_session() -> GameplaySession {
     let (session, active_profile_ids) = profile::get_session_snapshot_with_active_ids();
     GameplaySession {
         play_style: gameplay_play_style_from_profile(session.play_style),
@@ -596,14 +596,14 @@ fn gameplay_session() -> GameplaySession {
     }
 }
 
-type GameplayState = GameplayHost<GameplayLobbySession, MountedGameplay>;
+pub(crate) type GameplayState = GameplayHost<GameplayLobbySession, MountedGameplay>;
 type PracticeState = PracticeHost<GameplayState, practice::PracticePresentation>;
 pub(crate) type EvaluationState = <ActiveTheme as ThemeEvaluation>::EvaluationState;
 type PracticeEditSnapshot = crate::gameplay_runtime::PracticeEditSnapshot<
     <practice::PracticePresentation as PracticeLivePresentation<MountedGameplay>>::EditSnapshot,
 >;
 
-fn gameplay_presentation_init(
+pub(crate) fn gameplay_presentation_init(
     profiles: &[profile_data::Profile; MAX_PLAYERS],
 ) -> GameplayPresentationInit {
     let hud = profile::gameplay_hud_snapshot();
@@ -744,7 +744,7 @@ pub struct AppState {
 
 // Gameplay preparation loads Lua and builds the stage on the worker stack.
 // Debug builds need room for the stage's large temporaries as well as Lua calls.
-const GAMEPLAY_PREPARE_STACK_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const GAMEPLAY_PREPARE_STACK_BYTES: usize = 32 * 1024 * 1024;
 
 struct PendingGameplayInit {
     receiver: std::sync::mpsc::Receiver<Result<GameplayState, String>>,
@@ -1013,7 +1013,7 @@ fn independent_banner_video_paths<'a>(
         .collect()
 }
 
-fn prewarm_gameplay_text_layout_cache(
+pub(crate) fn prewarm_gameplay_text_layout_cache(
     assets: &RenderAssets,
     metrics: &Metrics,
     cache: &mut compose::TextLayoutCache,
@@ -1090,7 +1090,7 @@ fn prewarm_gameplay_text_layout_cache(
 }
 
 #[inline(always)]
-fn arrow_effect_time_seconds(at: Instant) -> f64 {
+pub(crate) fn arrow_effect_time_seconds(at: Instant) -> f64 {
     deadlib_platform::uptime::since_start(at).as_secs_f64()
 }
 
@@ -3585,7 +3585,7 @@ impl App {
         changed
     }
 
-    fn gameplay_stage_result(gameplay: &ActiveGameplayStage) -> stage_stats::StageSummary {
+    pub(crate) fn gameplay_stage_result(gameplay: &ActiveGameplayStage) -> stage_stats::StageSummary {
         let online = std::array::from_fn(|player| {
             if player >= gameplay.num_players().min(MAX_PLAYERS) {
                 return Default::default();
@@ -3626,7 +3626,7 @@ impl App {
         (result, context)
     }
 
-    fn execute_evaluation_score_runtime(gameplay: &ActiveGameplayStage, pack_group: &str) {
+    pub(crate) fn execute_evaluation_score_runtime(gameplay: &ActiveGameplayStage, pack_group: &str) {
         // Persist one score file per play, including fails and replay lane input,
         // unless the gameplay runtime marked the run as disqualified.
         deadsync_profile_gameplay::save_local_scores_from_app_runtime(gameplay);
@@ -7782,7 +7782,7 @@ impl App {
         true
     }
 
-    fn refresh_gameplay_background_path(
+    pub(crate) fn refresh_gameplay_background_path(
         state: &mut GameplayState,
         show_video_backgrounds: bool,
     ) -> Option<PathBuf> {
@@ -11417,6 +11417,8 @@ impl ApplicationHandler<UserEvent> for App {
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 self.handle_unix_window_keyboard(event_loop, &key_event);
             }
+            // Never asked for; see `deadlib_window::event::set_mouse_events`.
+            WindowEvent::Mouse(_) => {}
             WindowEvent::RedrawRequested => {
                 let redraw_started = Instant::now();
                 let (request_to_redraw_us, redraw_request_reason) =
@@ -11559,6 +11561,9 @@ pub fn load_profiles() {
         config::runtime_update::update_default_profiles,
     );
 }
+
+// Experimental startup path for themes other than Simply Love.
+pub use crate::theme_host::{requested_theme, run as run_theme};
 
 pub fn run(
     dirs: AppDirs,

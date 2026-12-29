@@ -5,6 +5,8 @@ mod platform;
 #[cfg(all(unix, not(target_os = "macos")))]
 #[path = "opengl/egl.rs"]
 mod platform;
+#[path = "opengl/theme_shader.rs"]
+mod theme_shader;
 use crate::{BackendOptions, Texture as FacadeTexture};
 use deadlib_image::RgbaImage;
 use deadlib_log::{info, warn};
@@ -29,8 +31,13 @@ const FENCE_BUDGET: Duration = Duration::from_millis(2);
 pub struct Texture {
     id: scene::TextureId,
     yuv: bool,
+    /// Level count: 1, or an engine-built mip chain's.
+    levels: u32,
 }
 impl Texture {
+    pub const fn mip_levels(&self) -> u32 {
+        self.levels
+    }
     pub const fn is_yuv420(&self) -> bool {
         self.yuv
     }
@@ -41,6 +48,15 @@ fn rgba(image: &RgbaImage) -> scene::TextureData<'_> {
         height: image.height(),
         pixels: image.as_raw(),
     }
+}
+fn mip_levels(mips: &[RgbaImage]) -> Vec<scene::MipLevel<'_>> {
+    mips.iter()
+        .map(|m| scene::MipLevel {
+            width: m.width(),
+            height: m.height(),
+            pixels: m.as_raw(),
+        })
+        .collect()
 }
 fn yuv(v: Yuv420Upload<'_>) -> scene::TextureData<'_> {
     scene::TextureData::Yuv420 {
@@ -155,6 +171,7 @@ layout!(
     additive_uv,
     additive_texture
 );
+layout!(shader::ShaderVertex, scene::ShaderVertex, pos, local, tint);
 const _: () = {
     assert!(size_of::<ProjectionMatrix>() == size_of::<scene::Matrix>());
     assert!(align_of::<ProjectionMatrix>() >= align_of::<scene::Matrix>());
@@ -177,6 +194,7 @@ view!(sprites, SpriteInstanceRaw, scene::FullSprite);
 view!(meshes, MeshVertex, scene::MeshVertex);
 view!(vertices, TexturedMeshVertex, scene::TexturedVertex);
 view!(instances, TexturedMeshInstanceRaw, scene::TexturedInstance);
+view!(shader_vertices, shader::ShaderVertex, scene::ShaderVertex);
 view!(matrices, ProjectionMatrix, scene::Matrix);
 
 struct Retained {
@@ -187,6 +205,9 @@ struct Scratch {
     sprites: Vec<scene::FullSprite>,
     mesh: Vec<scene::MeshVertex>,
     instances: Vec<scene::TexturedInstance>,
+    shader_vertices: Vec<scene::ShaderVertex>,
+    shader_params: Vec<scene::ShaderParams>,
+    programs: std::collections::HashMap<shader::ShaderId, scene::ProgramId>,
     ops: Vec<scene::DrawOp>,
     target_ranges: Vec<std::ops::Range<usize>>,
     uploads: TexturedMeshUploads,
@@ -199,6 +220,9 @@ impl Scratch {
             sprites: Vec::with_capacity(4096),
             mesh: Vec::with_capacity(2048),
             instances: Vec::with_capacity(512),
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
+            programs: std::collections::HashMap::new(),
             ops: Vec::with_capacity(1024),
             target_ranges: Vec::with_capacity(16),
             uploads: TexturedMeshUploads::with_capacity(1024, 64),
@@ -215,6 +239,8 @@ impl Scratch {
         self.sprites.clear();
         self.mesh.clear();
         self.instances.clear();
+        self.shader_vertices.clear();
+        self.shader_params.clear();
         self.ops.clear();
         self.target_ranges.clear();
         self.geometry_base = 0;
@@ -242,6 +268,7 @@ impl Scratch {
                 &p.sprite_instances,
                 &p.mesh_vertices,
                 &p.tmesh_instances,
+                (&p.shader_vertices, &p.shader_params),
                 p.tmesh_geometries.len(),
                 &p.ops,
                 textures,
@@ -253,6 +280,7 @@ impl Scratch {
             &frame.sprite_instances,
             &frame.mesh_vertices,
             &frame.tmesh_instances,
+            (&frame.shader_vertices, &frame.shader_params),
             frame.tmesh_geometries.len(),
             &frame.ops,
             textures,
@@ -265,6 +293,7 @@ impl Scratch {
         s: &[SpriteInstanceRaw],
         m: &[MeshVertex],
         i: &[TexturedMeshInstanceRaw],
+        shaded: (&[shader::ShaderVertex], &[shader::ShaderParams]),
         geometry_count: usize,
         commands: &[DrawOp],
         textures: &TextureHandleMap<FacadeTexture>,
@@ -276,7 +305,13 @@ impl Scratch {
             u32::try_from(self.mesh.len())?,
             u32::try_from(self.instances.len())?,
         );
+        let (vb, pb) = (
+            u32::try_from(self.shader_vertices.len())?,
+            u32::try_from(self.shader_params.len())?,
+        );
         if flat {
+            self.shader_vertices.extend_from_slice(shader_vertices(shaded.0));
+            self.shader_params.extend_from_slice(shaded.1);
             self.sprites.extend_from_slice(sprites(s));
             self.mesh.extend_from_slice(meshes(m));
             self.instances.extend_from_slice(instances(i));
@@ -302,6 +337,28 @@ impl Scratch {
                     blend: blend(r.blend),
                     camera: r.camera,
                 }),
+                DrawOp::Shader(r) => {
+                    // An unregistered shader or a missing image draws nothing.
+                    let Some(&program) = self.programs.get(&r.shader) else {
+                        continue;
+                    };
+                    let refs = r.textures.map(|handle| texture_ref(textures, handle));
+                    if refs.iter().zip(r.textures).any(|(t, handle)| {
+                        *t == scene::TextureRef::Missing && handle != INVALID_TEXTURE_HANDLE
+                    }) {
+                        continue;
+                    }
+                    let offset = || deadlib_render_backend_gl::Error::Invalid("shader offset");
+                    scene::DrawOp::Shader(scene::ShaderRun {
+                        program,
+                        first: vb.checked_add(r.vertex_start).ok_or_else(offset)?,
+                        count: r.vertex_count,
+                        params: pb.checked_add(r.params).ok_or_else(offset)?,
+                        textures: refs,
+                        add: r.blend == shader::ShaderBlend::Add,
+                        camera: r.camera,
+                    })
+                }
                 DrawOp::TexturedMesh(r) => {
                     let Some(source) = source.get(r.geometry as usize) else {
                         continue;
@@ -465,14 +522,25 @@ impl State {
         let started = Instant::now();
         let range = self.scratch.prepare(&mut self.renderer, frame, textures)?;
         let s = &self.scratch;
-        let (sprites, mesh, instances) = if frame.render_targets.is_empty() {
+        let (sprites, mesh, instances, shader_vertices, shader_params) = if frame
+            .render_targets
+            .is_empty()
+        {
             (
                 sprites(&frame.sprite_instances),
                 meshes(&frame.mesh_vertices),
                 instances(&frame.tmesh_instances),
+                shader_vertices(&frame.shader_vertices),
+                &frame.shader_params[..],
             )
         } else {
-            (&s.sprites[..], &s.mesh[..], &s.instances[..])
+            (
+                &s.sprites[..],
+                &s.mesh[..],
+                &s.instances[..],
+                &s.shader_vertices[..],
+                &s.shader_params[..],
+            )
         };
         self.renderer.reserve_frame(
             sprites.len(),
@@ -489,6 +557,8 @@ impl State {
             mesh,
             textured_vertices: vertices(&s.uploads.vertices),
             textured_instances: instances,
+            shader_vertices,
+            shader_params,
             targets: &[],
             ops: &s.ops[range],
             updates: &[],
@@ -606,7 +676,7 @@ impl State {
         // The engine can update any asset in place; Single uses one physical
         // image even for dynamic assets. No duplicated textures for stills.
         let id = self.renderer.create_texture(data, sampler(desc), true)?;
-        Ok(Texture { id, yuv })
+        Ok(Texture { id, yuv, levels: 1 })
     }
     pub(super) fn create_texture(
         &mut self,
@@ -614,6 +684,78 @@ impl State {
         desc: SamplerDesc,
     ) -> Result<Texture> {
         self.create(rgba(image), desc)
+    }
+    pub(super) fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            mipmaps: true,
+            mip_chain_upload: true,
+            mip_lod_bias: self.renderer.supports_lod_bias(),
+            max_texture_size: Some(self.renderer.max_texture_size()).filter(|&size| size > 0),
+            custom_shaders: self.renderer.supports_shaders(),
+            ..Capabilities::BASELINE
+        }
+    }
+    /// Translate and link a theme shader, replacing one of the same id.
+    /// Contexts without theme shaders accept registrations as no-ops.
+    pub(super) fn register_shader(&mut self, source: &shader::ShaderSource) -> Result<()> {
+        if !self.renderer.supports_shaders() {
+            return Ok(());
+        }
+        let dialect = if self.renderer.wants_es_shaders() {
+            theme_shader::Dialect::Es300
+        } else {
+            theme_shader::Dialect::Desktop330
+        };
+        let glsl = theme_shader::translate(&source.name, &source.wgsl, dialect)?;
+        let old = self.scratch.programs.get(&source.id).copied();
+        let id = self
+            .renderer
+            .register_program(
+                scene::ProgramSource {
+                    vertex: &glsl.vertex,
+                    fragment: &glsl.fragment,
+                    blocks: &glsl.blocks,
+                    samplers: &glsl.samplers,
+                },
+                old,
+            )
+            .map_err(|e| format!("shader '{}' (GLSL): {e}", source.name))?;
+        self.scratch.programs.insert(source.id, id);
+        Ok(())
+    }
+    pub(super) fn create_texture_with_mips(
+        &mut self,
+        image: &RgbaImage,
+        mips: &[RgbaImage],
+        desc: SamplerDesc,
+        lod_bias: f32,
+    ) -> Result<Texture> {
+        self.renderer.reserve_texture_slots(1)?;
+        let id = self.renderer.create_texture_with_mips(
+            rgba(image),
+            &mip_levels(mips),
+            sampler(desc),
+            lod_bias,
+        )?;
+        Ok(Texture {
+            id,
+            yuv: false,
+            levels: mips.len() as u32 + 1,
+        })
+    }
+    pub(super) fn update_texture_with_mips(
+        &mut self,
+        texture: &Texture,
+        image: &RgbaImage,
+        mips: &[RgbaImage],
+    ) -> Result<()> {
+        self.renderer.update_texture_now(scene::TextureUpdate {
+            texture: texture.id,
+            data: rgba(image),
+        })?;
+        self.renderer
+            .update_texture_mips(texture.id, &mip_levels(mips))?;
+        Ok(())
     }
     pub(super) fn create_yuv420_texture(
         &mut self,
@@ -623,6 +765,20 @@ impl State {
         self.create(yuv(upload), desc)
     }
     pub(super) fn update_texture(&mut self, texture: &Texture, image: &RgbaImage) -> Result<()> {
+        if texture.levels > 1 {
+            // Rebuild the chain so minified draws never sample stale levels.
+            let levels = u8::try_from(texture.levels)?;
+            let mips: Vec<RgbaImage> = mipmap::build_mip_chain_rgba8(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                levels,
+            )
+            .into_iter()
+            .filter_map(|level| RgbaImage::from_raw(level.width, level.height, level.pixels))
+            .collect();
+            return self.update_texture_with_mips(texture, image, &mips);
+        }
         self.renderer.update_texture_now(scene::TextureUpdate {
             texture: texture.id,
             data: rgba(image),

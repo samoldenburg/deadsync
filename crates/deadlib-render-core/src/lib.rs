@@ -1,12 +1,16 @@
+mod capabilities;
 pub mod color;
 mod frame;
 #[cfg(any(test, feature = "test-util"))]
 pub mod frame_compare;
+pub mod mipmap;
+pub mod shader;
 mod texture_backend;
 pub mod upload;
 pub mod vulkan_surface_policy;
 mod yuv;
 
+pub use capabilities::Capabilities;
 pub use frame::{
     CameraUploadCache, DRAW_STORAGE_NAMES, DRAW_STORAGE_SLOTS, DrawOp, DrawStorageStats, MeshRun,
     RenderFrame, RenderTargetFrame, SOFTWARE_MESH_STORAGE_SLOT, SOFTWARE_OBJECTS_STORAGE_SLOT,

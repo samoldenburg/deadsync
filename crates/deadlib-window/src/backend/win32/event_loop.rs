@@ -2,7 +2,7 @@ use super::{
     EventLoopError, MonitorHandle, OsError, Window, WindowAttributes, WindowId, dpi, monitor,
 };
 use crate::dpi::PhysicalSize;
-use crate::event::{ApplicationHandler, ControlFlow, KeyEvent, WindowEvent};
+use crate::event::{ApplicationHandler, ControlFlow, KeyEvent, MouseEvent, WindowEvent};
 use deadlib_platform::input::KeyCode;
 use std::{
     cell::{Cell, RefCell},
@@ -47,6 +47,7 @@ pub(super) enum Event {
         repeat: bool,
         text: Option<String>,
     },
+    Mouse(MouseEvent),
     Redraw,
 }
 
@@ -481,6 +482,7 @@ impl<A: ApplicationHandler<T>, T: 'static> Runner<'_, A, T> {
                             text: text.as_deref(),
                         },
                     },
+                    Event::Mouse(mouse) => WindowEvent::Mouse(*mouse),
                     Event::Redraw => {
                         self.redraw.set(true);
                         WindowEvent::RedrawRequested

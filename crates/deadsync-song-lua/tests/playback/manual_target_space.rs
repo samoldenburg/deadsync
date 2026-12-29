@@ -186,6 +186,8 @@ fn target_frame(target: &RenderTargetFrame) -> RenderFrame {
         mesh_vertices: target.mesh_vertices.clone(),
         tmesh_instances: target.tmesh_instances.clone(),
         tmesh_geometries: target.tmesh_geometries.clone(),
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: target.ops.clone(),
     }
 }

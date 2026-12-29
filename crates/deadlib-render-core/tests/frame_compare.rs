@@ -27,6 +27,8 @@ fn render_fixture() -> RenderFrame {
             vertices: TexturedMeshVertices::Shared(geometry),
             cache_key: 41,
         }],
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![
             DrawOp::Sprite(SpriteRun {
                 instance_start: 0,
@@ -268,6 +270,8 @@ fn semantic_comparison_accepts_mesh_and_textured_mesh_coalescing() {
                 mesh_vertices: frame.mesh_vertices,
                 tmesh_instances: frame.tmesh_instances,
                 tmesh_geometries: frame.tmesh_geometries,
+                shader_vertices: Vec::new(),
+                shader_params: Vec::new(),
                 ops: frame.ops,
             });
         outer

@@ -54,6 +54,8 @@ fn frame(mode: f32) -> RenderFrame {
             cache_key: 0,
             vertices: TexturedMeshVertices::Shared(Arc::from(vertices)),
         }],
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![DrawOp::TexturedMesh(TexturedMeshRun {
             sampler: None,
             additive_texture: 2,
@@ -193,6 +195,8 @@ fn sphere_material_pixels() {
             mesh_vertices: vec![],
             tmesh_instances: std::mem::take(&mut draw.tmesh_instances),
             tmesh_geometries: std::mem::take(&mut draw.tmesh_geometries),
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: std::mem::take(&mut draw.ops),
         });
         draw.sprite_instances.push(SpriteInstanceRaw {

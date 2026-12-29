@@ -7,6 +7,8 @@ use deadlib_render_core::{
     TexturedMeshGeometry, TexturedMeshInstanceRaw, Yuv420Upload, draw_storage_stats,
     is_render_target_texture, render_target_base_handle, render_target_uses_nearest,
     texture_sampler_desc,
+    mipmap::{build_mip_chain_rgba8, select_mip, triangle_lod},
+    shader::{CpuFrag, CpuShade, ShaderBlend, ShaderId, ShaderSource},
 };
 use deadlib_log::info;
 use std::{error::Error, num::NonZeroU32, sync::Arc, time::Instant};
@@ -33,6 +35,26 @@ pub struct Texture {
     yuv420: bool,
     // Empty for uploaded byte images; captures retain physical RGBA16F texels.
     half_pixels: Vec<u64>,
+    /// Engine-built levels below `image`, for textures created with mips.
+    mip_chain: Option<Box<MipChain>>,
+}
+
+/// Levels 1.. of a texture's mip chain and the bias its lookups apply.
+pub struct MipChain {
+    levels: Vec<RgbaImage>,
+    lod_bias: f32,
+}
+
+/// What this renderer supports beyond the shared baseline.
+#[must_use]
+pub const fn capabilities() -> deadlib_render_core::Capabilities {
+    deadlib_render_core::Capabilities {
+        mipmaps: true,
+        mip_chain_upload: true,
+        mip_lod_bias: true,
+        custom_shaders: true,
+        ..deadlib_render_core::Capabilities::BASELINE
+    }
 }
 
 pub trait TextureLookup {
@@ -40,7 +62,9 @@ pub trait TextureLookup {
 }
 
 pub struct State {
-    surface: surface::Surface,
+    /// `None` for a headless renderer, which draws into `headless_pixels`.
+    surface: Option<surface::Surface>,
+    headless_pixels: Vec<u32>,
     window_size: PhysicalSize<u32>,
     surface_resize_pending: bool,
     projection: Matrix4,
@@ -56,6 +80,8 @@ pub struct State {
     // are reset only when a depth-tested draw reaches them.
     depth: Vec<f32>,
     offscreen_targets: Vec<OffscreenTarget>,
+    /// Registered theme shaders' CPU versions, by id (a handful per theme).
+    shaders: Vec<(ShaderId, CpuShade)>,
 }
 
 /// Render-thread-owned, song-reused software `ActorFrameTexture` storage.
@@ -217,6 +243,11 @@ struct SoftwarePass<'a> {
     mesh_vertices: &'a [deadlib_render_core::MeshVertex],
     tmesh_instances: &'a [TexturedMeshInstanceRaw],
     tmesh_geometries: &'a [TexturedMeshGeometry],
+    shader_vertices: &'a [deadlib_render_core::shader::ShaderVertex],
+    shader_params: &'a [deadlib_render_core::shader::ShaderParams],
+    /// Registered shaders; the renderer sets it, so passes built from a
+    /// frame alone draw no shader runs.
+    shaders: &'a [(ShaderId, CpuShade)],
     ops: &'a [DrawOp],
 }
 
@@ -231,6 +262,9 @@ impl<'a> From<&'a RenderFrame> for SoftwarePass<'a> {
             mesh_vertices: &frame.mesh_vertices,
             tmesh_instances: &frame.tmesh_instances,
             tmesh_geometries: &frame.tmesh_geometries,
+            shader_vertices: &frame.shader_vertices,
+            shader_params: &frame.shader_params,
+            shaders: &[],
             ops: &frame.ops,
         }
     }
@@ -247,6 +281,9 @@ impl<'a> From<&'a RenderTargetFrame> for SoftwarePass<'a> {
             mesh_vertices: &frame.mesh_vertices,
             tmesh_instances: &frame.tmesh_instances,
             tmesh_geometries: &frame.tmesh_geometries,
+            shader_vertices: &frame.shader_vertices,
+            shader_params: &frame.shader_params,
+            shaders: &[],
             ops: &frame.ops,
         }
     }
@@ -304,6 +341,18 @@ enum PreparedObject {
         texture_handle: TextureHandle,
         sampler: Option<MeshSampler>,
     },
+    /// A theme shader run, drawn as one whole object: its few triangles are
+    /// projected again in each stripe, which costs nothing next to shading.
+    Shader {
+        vertex_start: u32,
+        vertex_count: u32,
+        projection: Matrix4,
+        rows: ScreenRows,
+        shade: CpuShade,
+        params: u32,
+        textures: [TextureHandle; 2],
+        blend: ShaderBlend,
+    },
 }
 
 impl PreparedObject {
@@ -312,7 +361,8 @@ impl PreparedObject {
         match self {
             Self::Sprite { rows, .. }
             | Self::Mesh { rows, .. }
-            | Self::TexturedMesh { rows, .. } => *rows,
+            | Self::TexturedMesh { rows, .. }
+            | Self::Shader { rows, .. } => *rows,
             Self::ClearDepth | Self::DirectMesh { .. } | Self::DirectTexturedMesh { .. } => {
                 ScreenRows {
                     start: 0,
@@ -530,14 +580,28 @@ pub fn init(
 
     let window_size = window.inner_size();
 
-    let surface = surface::Surface::new(window)?;
+    Ok(new_state(Some(surface::Surface::new(window)?), window_size, projection))
+}
+
+/// A renderer with no window: frames are drawn into memory and read back
+/// with [`capture_frame`]. For offscreen exports and tools.
+#[must_use]
+pub fn init_headless(width: u32, height: u32, projection: Matrix4) -> State {
+    new_state(None, PhysicalSize::new(width, height), projection)
+}
+
+fn new_state(
+    surface: Option<surface::Surface>,
+    window_size: PhysicalSize<u32>,
+    projection: Matrix4,
+) -> State {
     let available_threads = std::thread::available_parallelism()
         .map(std::num::NonZero::get)
         .unwrap_or(1)
         .max(1);
-
-    Ok(State {
+    State {
         surface,
+        headless_pixels: Vec::new(),
         window_size,
         surface_resize_pending: true,
         projection,
@@ -550,7 +614,37 @@ pub fn init(
         stripe_bins: StripeBins::warmed(),
         depth: vec![1.0; window_size.width as usize * window_size.height as usize],
         offscreen_targets: Vec::with_capacity(4),
-    })
+        shaders: Vec::new(),
+    }
+}
+
+/// Makes a theme shader drawable: `DrawOp::Shader` runs naming `source.id`
+/// call its CPU version per pixel. Registering an id again replaces it.
+pub fn register_shader(state: &mut State, source: &ShaderSource) {
+    let shade = source.cpu.clone();
+    if let Some(entry) = state.shaders.iter_mut().find(|(id, _)| *id == source.id) {
+        entry.1 = shade;
+    } else {
+        state.shaders.push((source.id, shade));
+    }
+}
+
+/// The last frame drawn by a headless renderer, as straight RGBA.
+///
+/// # Errors
+///
+/// Fails for a windowed renderer, which presents instead of retaining frames.
+pub fn capture_frame(state: &State) -> Result<RgbaImage, Box<dyn Error>> {
+    if state.surface.is_some() {
+        return Err("capture is only available from a headless software renderer".into());
+    }
+    let PhysicalSize { width, height } = state.window_size;
+    let mut bytes = Vec::with_capacity(state.headless_pixels.len() * 4);
+    for pixel in &state.headless_pixels {
+        let [a, r, g, b] = pixel.to_be_bytes();
+        bytes.extend_from_slice(&[r, g, b, a]);
+    }
+    RgbaImage::from_raw(width, height, bytes).ok_or_else(|| "no frame drawn yet".into())
 }
 
 pub const fn set_thread_hint(state: &mut State, threads: Option<usize>) {
@@ -583,13 +677,114 @@ pub fn create_texture(image: &RgbaImage, sampler: SamplerDesc) -> Result<Texture
         opaque: texture_is_opaque(image),
         yuv420: false,
         half_pixels: Vec::new(),
+        mip_chain: None,
     })
 }
 
+/// A texture that samples `mips` (levels 1.., each half the one above, as
+/// `deadlib_render_core::mipmap` builds them) when minified, with `lod_bias`
+/// added to every level-of-detail. Lookups through a nearest per-draw
+/// sampler read the base level only.
+///
+/// # Errors
+/// A level's size does not follow from the one above it.
+pub fn create_texture_with_mips(
+    image: &RgbaImage,
+    mips: &[RgbaImage],
+    sampler: SamplerDesc,
+    lod_bias: f32,
+) -> Result<Texture, Box<dyn Error>> {
+    check_mip_sizes(image, mips)?;
+    Ok(Texture {
+        image: image.clone(),
+        sampler: SamplerDesc {
+            mipmaps: !mips.is_empty(),
+            ..sampler
+        },
+        opaque: texture_is_opaque(image),
+        yuv420: false,
+        half_pixels: Vec::new(),
+        mip_chain: (!mips.is_empty()).then(|| {
+            Box::new(MipChain {
+                levels: mips.to_vec(),
+                lod_bias,
+            })
+        }),
+    })
+}
+
+fn check_mip_sizes(image: &RgbaImage, mips: &[RgbaImage]) -> Result<(), Box<dyn Error>> {
+    for (index, level) in mips.iter().enumerate() {
+        let expected = deadlib_render_core::mipmap::mip_level_size(
+            image.width(),
+            image.height(),
+            index as u32 + 1,
+        );
+        if level.dimensions() != expected {
+            return Err(std::io::Error::other(format!(
+                "mip level {} is {:?}, expected {expected:?}",
+                index + 1,
+                level.dimensions()
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Levels in `texture`'s chain, base included (1 without mips).
+#[must_use]
+pub fn texture_mip_levels(texture: &Texture) -> u32 {
+    texture
+        .mip_chain
+        .as_ref()
+        .map_or(1, |chain| chain.levels.len() as u32 + 1)
+}
+
+/// Replaces the base level. A texture with mips rebuilds its chain (same
+/// level count where the new size allows) from `image`, so it never samples
+/// stale levels.
 pub fn update_texture(texture: &mut Texture, image: &RgbaImage) -> Result<(), Box<dyn Error>> {
+    if let Some(chain) = texture.mip_chain.as_mut() {
+        let levels = (chain.levels.len() + 1).min(usize::from(u8::MAX)) as u8;
+        chain.levels = build_mip_chain_rgba8(image.as_raw(), image.width(), image.height(), levels)
+            .into_iter()
+            .filter_map(|level| RgbaImage::from_raw(level.width, level.height, level.pixels))
+            .collect();
+        if chain.levels.is_empty() {
+            texture.mip_chain = None;
+            texture.sampler.mipmaps = false;
+        }
+    }
     texture.image.clone_from(image);
     texture.opaque = texture_is_opaque(image);
     texture.yuv420 = false;
+    texture.half_pixels.clear();
+    Ok(())
+}
+
+/// Replaces the base level and the chain below it (same level count).
+///
+/// # Errors
+/// The texture has no chain, the level count changed, or a level's size
+/// does not follow from the one above it.
+pub fn update_texture_with_mips(
+    texture: &mut Texture,
+    image: &RgbaImage,
+    mips: &[RgbaImage],
+) -> Result<(), Box<dyn Error>> {
+    check_mip_sizes(image, mips)?;
+    let Some(chain) = texture.mip_chain.as_mut() else {
+        return Err(std::io::Error::other("texture has no mip chain").into());
+    };
+    if chain.levels.len() != mips.len() {
+        return Err(std::io::Error::other("mip level count changed").into());
+    }
+    for (level, source) in chain.levels.iter_mut().zip(mips) {
+        level.clone_from(source);
+    }
+    texture.image.clone_from(image);
+    texture.opaque = texture_is_opaque(image);
     texture.half_pixels.clear();
     Ok(())
 }
@@ -605,6 +800,7 @@ pub fn create_yuv420_texture(
         opaque: true,
         yuv420: true,
         half_pixels: Vec::new(),
+        mip_chain: None,
     })
 }
 
@@ -690,6 +886,7 @@ fn create_offscreen_target(
             opaque: false,
             yuv420: false,
             half_pixels: vec![0; if float_color { len } else { 0 }],
+            mip_chain: None,
         },
         pixels,
         half_pixels,
@@ -877,7 +1074,10 @@ fn draw_offscreen_targets(
             external: textures,
             targets: &targets,
         };
-        let software_pass = SoftwarePass::from(pass);
+        let software_pass = SoftwarePass {
+            shaders: &state.shaders,
+            ..SoftwarePass::from(pass)
+        };
         let fixed_vertices = prepare_objects(
             software_pass,
             state.projection,
@@ -982,7 +1182,10 @@ pub fn draw(
         external: textures,
         targets: &state.offscreen_targets,
     };
-    let software_frame = SoftwarePass::from(frame);
+    let software_frame = SoftwarePass {
+        shaders: &state.shaders,
+        ..SoftwarePass::from(frame)
+    };
     let fixed_vertices = prepare_objects(
         software_frame,
         default_proj,
@@ -1006,9 +1209,11 @@ pub fn draw(
 
     let backend_setup_started = Instant::now();
     if state.surface_resize_pending {
-        let resize_w = NonZeroU32::new(width).unwrap();
-        let resize_h = NonZeroU32::new(height).unwrap();
-        state.surface.resize(resize_w, resize_h)?;
+        if let Some(surface) = &mut state.surface {
+            let resize_w = NonZeroU32::new(width).unwrap();
+            let resize_h = NonZeroU32::new(height).unwrap();
+            surface.resize(resize_w, resize_h)?;
+        }
         state.surface_resize_pending = false;
     }
 
@@ -1017,7 +1222,13 @@ pub fn draw(
     } else {
         None
     };
-    let buffer = state.surface.buffer_mut()?;
+    let buffer: &mut [u32] = match &mut state.surface {
+        Some(surface) => surface.buffer_mut()?,
+        None => {
+            state.headless_pixels.resize(w * h, 0);
+            &mut state.headless_pixels
+        }
+    };
     let backend_setup_us = elapsed_us_since(backend_setup_started);
     let backend_record_started = Instant::now();
     let clear = pack_rgba(frame.clear_color);
@@ -1075,7 +1286,9 @@ pub fn draw(
     let backend_record_us = elapsed_us_since(backend_record_started);
 
     let present_started = Instant::now();
-    state.surface.present()?;
+    if let Some(surface) = &mut state.surface {
+        surface.present()?;
+    }
 
     // The software path retains its own prepared-object and projected-vertex storage.
     let mut storage = draw_storage_stats(frame, None);
@@ -1272,6 +1485,38 @@ fn prepare_objects(
                     });
                 }
             }
+            DrawOp::Shader(run) => {
+                let Some((_, shade)) = frame.shaders.iter().find(|(id, _)| *id == run.shader) else {
+                    continue;
+                };
+                if frame.shader_params.get(run.params as usize).is_none() {
+                    continue;
+                }
+                let projection = frame
+                    .cameras
+                    .get(run.camera as usize)
+                    .copied()
+                    .unwrap_or(default_proj);
+                let start = run.vertex_start as usize;
+                let end = start.saturating_add(run.vertex_count as usize);
+                let Some(vertices) = frame.shader_vertices.get(start..end) else {
+                    continue;
+                };
+                let Some(rows) = shader_rows(&projection, vertices, width, height) else {
+                    continue;
+                };
+                fixed_vertices = fixed_vertices.saturating_add(run.vertex_count);
+                prepared.push(PreparedObject::Shader {
+                    vertex_start: run.vertex_start,
+                    vertex_count: run.vertex_count,
+                    projection,
+                    rows,
+                    shade: shade.clone(),
+                    params: run.params,
+                    textures: run.textures,
+                    blend: run.blend,
+                });
+            }
         }
     }
     fixed_vertices
@@ -1288,7 +1533,7 @@ fn draw_rows(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     fixed_vertices: u32,
 
     depth: &mut [f32],
@@ -1418,7 +1663,7 @@ fn draw_prepared<'a>(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 
     depth: &mut DepthRows<'_>,
 ) -> u32 {
@@ -1622,6 +1867,43 @@ fn draw_prepared<'a>(
                 if *depth_test || *depth_write { depth } else { &mut no_depth },
             )
         }
+        PreparedObject::Shader {
+            vertex_start,
+            vertex_count,
+            projection,
+            rows,
+            shade,
+            params,
+            textures: slots,
+            blend,
+        } => {
+            if !(rows_known_visible || rows.overlaps(stripe_y_start, stripe_y_end)) {
+                return 0;
+            }
+            let start = *vertex_start as usize;
+            let end = start.saturating_add(*vertex_count as usize);
+            let (Some(vertices), Some(params)) = (
+                frame.shader_vertices.get(start..end),
+                frame.shader_params.get(*params as usize),
+            ) else {
+                return 0;
+            };
+            let slots = slots.map(|handle| ShaderSlot::resolve(textures, handle));
+            rasterize_shader(
+                projection,
+                vertices,
+                shade.as_ref(),
+                params,
+                &slots,
+                *blend,
+                width,
+                height,
+                stripe_y_start,
+                stripe_y_end,
+                buffer,
+            );
+            0
+        }
     }
 }
 
@@ -1635,7 +1917,7 @@ fn draw_prepared_triangle<'a>(
     texture_cache: &mut Option<(TextureHandle, Option<&'a Texture>)>,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     width: usize,
 
     depth: &mut DepthRows<'_>,
@@ -2460,11 +2742,16 @@ fn rasterize_prepared_sprite(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 ) {
     if width == 0 || height == 0 || stripe_y_start >= stripe_y_end {
         return;
     }
+    let corner = |v: &ScreenVertex| [v.x, v.y, v.u, v.v];
+    let image = image.at_lod(
+        sampler,
+        [corner(&vertices[0]), corner(&vertices[1]), corner(&vertices[2])],
+    );
 
     if let Some(inv_denom) = inv_denom[0] {
         rasterize_triangle_with_inv(
@@ -2511,7 +2798,7 @@ fn rasterize_prepared_mesh(
     blend: BlendMode,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     width: usize,
 ) {
     for triangle in triangles {
@@ -2537,7 +2824,7 @@ fn rasterize_prepared_tmesh(
     opaque: bool,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     width: usize,
 
     depth: &mut DepthRows<'_>,
@@ -2568,7 +2855,7 @@ fn rasterize_mesh_triangles(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 ) -> u32 {
     if vertices.len() < 3 || width == 0 || height == 0 || stripe_y_start >= stripe_y_end {
         return 0;
@@ -2620,6 +2907,218 @@ fn rasterize_mesh_triangles(
     verts_drawn
 }
 
+/// A vertex of a shader run in screen pixels (y down), or `None` where the
+/// mesh path would also drop its triangle.
+#[inline(always)]
+fn project_shader_vertex(
+    mvp: &Matrix4,
+    pos: [f32; 2],
+    width: usize,
+    height: usize,
+) -> Option<[f32; 2]> {
+    let clip = *mvp * Vector4::new(pos[0], pos[1], 0.0, 1.0);
+    if clip.w == 0.0 {
+        return None;
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    if !ndc_x.is_finite() || !ndc_y.is_finite() {
+        return None;
+    }
+    Some([
+        f32::midpoint(ndc_x, 1.0) * width as f32,
+        ((1.0 - ndc_y) * 0.5) * height as f32,
+    ])
+}
+
+#[inline(always)]
+fn project_shader_triangle(
+    mvp: &Matrix4,
+    triangle: &[deadlib_render_core::shader::ShaderVertex; 3],
+    width: usize,
+    height: usize,
+) -> Option<[[f32; 2]; 3]> {
+    Some([
+        project_shader_vertex(mvp, triangle[0].pos, width, height)?,
+        project_shader_vertex(mvp, triangle[1].pos, width, height)?,
+        project_shader_vertex(mvp, triangle[2].pos, width, height)?,
+    ])
+}
+
+/// The rows a shader run's visible triangles cover, or `None` without any.
+fn shader_rows(
+    mvp: &Matrix4,
+    vertices: &[deadlib_render_core::shader::ShaderVertex],
+    width: usize,
+    height: usize,
+) -> Option<ScreenRows> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for triangle in vertices.as_chunks::<3>().0 {
+        let Some(screen) = project_shader_triangle(mvp, triangle, width, height) else {
+            continue;
+        };
+        let Some(setup) = triangle_setup(screen.map(|p| p[0]), screen.map(|p| p[1]), width, height)
+        else {
+            continue;
+        };
+        min_y = min_y.min(setup.min_y);
+        max_y = max_y.max(setup.max_y);
+    }
+    (min_y <= max_y).then(|| ScreenRows {
+        start: min_y as u32,
+        end: max_y as u32 + 1,
+    })
+}
+
+/// A texture slot of a shader draw, resolved once per stripe.
+#[derive(Clone, Copy)]
+enum ShaderSlot<'a> {
+    /// `INVALID_TEXTURE_HANDLE`: the GPU backends bind 1x1 white.
+    White,
+    /// A handle with no texture (yet): transparent, like a missed target.
+    Missing,
+    Texture(Texels<'a>),
+}
+
+impl<'a> ShaderSlot<'a> {
+    fn resolve(textures: &'a (impl TextureLookup + Sync), handle: TextureHandle) -> Self {
+        if handle == deadlib_render_core::INVALID_TEXTURE_HANDLE {
+            return Self::White;
+        }
+        textures
+            .software_texture(handle)
+            .map_or(Self::Missing, |texture| Self::Texture(texture.texels()))
+    }
+
+    /// Bilinear, clamped to the edge, base level only; UV (0, 0) is the
+    /// image's top-left texel corner. Returns the texels as stored (straight
+    /// RGBA for uploaded images; a render target's blended contents), as a
+    /// GPU `textureSample` would.
+    #[inline(always)]
+    fn sample(self, uv: [f32; 2]) -> [f32; 4] {
+        const SAMPLER: SamplerDesc = SamplerDesc {
+            filter: SamplerFilter::Linear,
+            wrap: SamplerWrap::Clamp,
+            mipmaps: false,
+        };
+        match self {
+            Self::White => [1.0; 4],
+            Self::Missing => [0.0; 4],
+            Self::Texture(texels) => sample_tex_bilinear_raw::<4>(
+                texels,
+                texels.width.max(1),
+                texels.height.max(1),
+                uv[0],
+                uv[1],
+                SAMPLER,
+            )
+            .unwrap_or([0.0; 4]),
+        }
+    }
+}
+
+/// Shades the covered pixel centres of a run's triangles in these rows.
+/// Coverage and the top-left rule match the mesh rasteriser, so shapes split
+/// into triangles tile without seams. Attributes interpolate linearly in
+/// screen space (no perspective division), the shader's premultiplied
+/// output is multiplied by the interpolated tint as the GPU epilogue does,
+/// and the writer blends it premultiplied.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_shader(
+    mvp: &Matrix4,
+    vertices: &[deadlib_render_core::shader::ShaderVertex],
+    shade: &(dyn Fn(&CpuFrag<'_>) -> [f32; 4] + Send + Sync),
+    params: &deadlib_render_core::shader::ShaderParams,
+    slots: &[ShaderSlot<'_>; 2],
+    blend: ShaderBlend,
+    width: usize,
+    height: usize,
+    stripe_y_start: usize,
+    stripe_y_end: usize,
+    buffer: &mut impl PixelWriter,
+) {
+    if width == 0 || height == 0 || stripe_y_start >= stripe_y_end {
+        return;
+    }
+    let sample = |slot: usize, uv: [f32; 2]| slots.get(slot).map_or([0.0; 4], |s| s.sample(uv));
+    #[inline(always)]
+    fn lerp<const N: usize>(a: [f32; N], b: [f32; N], c: [f32; N], w: [f32; 3]) -> [f32; N] {
+        std::array::from_fn(|i| c[i].mul_add(w[2], a[i].mul_add(w[0], b[i] * w[1])))
+    }
+    for triangle in vertices.as_chunks::<3>().0 {
+        let Some(screen) = project_shader_triangle(mvp, triangle, width, height) else {
+            continue;
+        };
+        let [s0, s1, s2] = screen;
+        let Some(setup) = triangle_setup_in_rows(
+            screen.map(|p| p[0]),
+            screen.map(|p| p[1]),
+            width,
+            height,
+            stripe_y_start,
+            stripe_y_end,
+        ) else {
+            continue;
+        };
+        let Some((min_x, max_x, min_y, max_y, stripe_start)) =
+            setup.stripe_bounds(stripe_y_start, stripe_y_end)
+        else {
+            continue;
+        };
+        let inv_denom = setup.inv_denom;
+        let [v0, v1, v2] = triangle;
+        // World units per device pixel: the square root of the triangle's
+        // area ratio, exact for any affine camera.
+        let world_area = edge_function(
+            v0.pos[0], v0.pos[1], v1.pos[0], v1.pos[1], v2.pos[0], v2.pos[1],
+        )
+        .abs();
+        let world_px = (world_area * inv_denom.abs()).sqrt();
+        let edges = [
+            owns_edge(s1[0], s1[1], s2[0], s2[1], inv_denom),
+            owns_edge(s2[0], s2[1], s0[0], s0[1], inv_denom),
+            owns_edge(s0[0], s0[1], s1[0], s1[1], inv_denom),
+        ];
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            let row = (y - stripe_start) as usize;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let w0 = edge_function(s1[0], s1[1], s2[0], s2[1], px, py) * inv_denom;
+                let w1 = edge_function(s2[0], s2[1], s0[0], s0[1], px, py) * inv_denom;
+                let w2 = 1.0 - w0 - w1;
+                if !covered([w0, w1, w2], edges) {
+                    continue;
+                }
+                let w = [w0, w1, w2];
+                let tint = lerp(v0.tint, v1.tint, v2.tint, w);
+                let color = shade(&CpuFrag {
+                    local: lerp(v0.local, v1.local, v2.local, w),
+                    world: lerp(v0.pos, v1.pos, v2.pos, w),
+                    params,
+                    world_px,
+                    sample: &sample,
+                });
+                let fade = tint[3];
+                let out = [
+                    color[0] * tint[0] * fade,
+                    color[1] * tint[1] * fade,
+                    color[2] * tint[2] * fade,
+                    color[3] * fade,
+                ];
+                if out == [0.0; 4] {
+                    continue;
+                }
+                buffer.write_premultiplied(row * width + x as usize, out, blend);
+            }
+        }
+    }
+}
+
 // Environment coordinates are generated at vertices, then perspective-correctly
 // interpolated. Stack triangles also preserve clipping without transient buffers.
 #[allow(clippy::too_many_arguments)]
@@ -2635,7 +3134,7 @@ fn rasterize_environment(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     depth: &mut DepthRows<'_>,
 ) -> u32 {
     let texture_uvs = deadlib_render_core::textured_mesh_uv_mapper(instance);
@@ -2764,7 +3263,7 @@ unsafe fn rasterize_environment_triangle_fma(
     additive: Option<&Texture>,
     width: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     depth: &mut DepthRows<'_>,
 ) {
     rasterize_environment_triangle_impl::<true>(
@@ -2798,7 +3297,7 @@ fn rasterize_environment_triangle_impl<const PACKED: bool>(
     additive: Option<&Texture>,
     width: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     depth: &mut DepthRows<'_>,
 ) {
     let (min_x, max_x, min_y, max_y, start) = bounds;
@@ -2874,7 +3373,7 @@ fn rasterize_environment_triangle_impl<const PACKED: bool>(
             if !depth.test(index, z) {
                 continue;
             }
-            buffer(index, color, blend);
+            buffer.write(index, color, blend);
         }
     }
 }
@@ -2895,7 +3394,7 @@ fn rasterize_textured_mesh_triangles(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     cull_mode: f32,
 
     depth: &mut DepthRows<'_>,
@@ -2959,7 +3458,7 @@ fn rasterize_triangle_with_inv(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 ) {
     match (texture_mask, opaque) {
         (false, false) => rasterize_triangle_mode::<false, false>(
@@ -3040,7 +3539,7 @@ fn rasterize_triangle_mode<const MASK: bool, const OPAQUE: bool>(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 ) {
     match sampler.filter {
         SamplerFilter::Nearest => rasterize_triangle_impl::<false, MASK, OPAQUE>(
@@ -3090,7 +3589,7 @@ fn rasterize_triangle_tex_color(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 
     depth: &mut DepthRows<'_>,
 ) {
@@ -3132,12 +3631,14 @@ fn rasterize_triangle_tex_color_prepared(
     opaque: bool,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     width: usize,
 
     depth: &mut DepthRows<'_>,
 ) {
     let [v0, v1, v2] = vertices;
+    let corner = |v: &ScreenVertexTexColor| [v.x, v.y, v.u, v.v];
+    let image = image.at_lod(sampler, [corner(v0), corner(v1), corner(v2)]);
     match (texture_mask, opaque) {
         (false, false) => rasterize_triangle_tex_color_mode::<false, false>(
             v0,
@@ -3210,7 +3711,7 @@ fn rasterize_triangle_tex_color_mode<const MASK: bool, const OPAQUE: bool>(
     sampler: SamplerDesc,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     width: usize,
 
     depth: &mut DepthRows<'_>,
@@ -3261,7 +3762,7 @@ fn rasterize_triangle_color(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 ) {
     let Some(setup) = triangle_setup_in_rows(
         [v0.x, v1.x, v2.x],
@@ -3291,7 +3792,7 @@ fn rasterize_triangle_color_prepared(
     blend: BlendMode,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     width: usize,
 ) {
     let Some(bounds) = setup.stripe_bounds(stripe_y_start, stripe_y_end) else {
@@ -3321,7 +3822,7 @@ unsafe fn rasterize_triangle_color_fma(
     inv_denom: f32,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     width: usize,
 ) {
     rasterize_triangle_color_impl(vertices, inv_denom, bounds, width, blend, buffer);
@@ -3418,6 +3919,9 @@ fn sample_tex_linear<const OPAQUE: bool, const CHANNELS: usize>(
     v: f32,
     sampler: SamplerDesc,
 ) -> Option<[f32; CHANNELS]> {
+    if let Some(next) = tex_data.next {
+        return sample_tex_trilinear::<OPAQUE, CHANNELS>(tex_data, tex_w, tex_h, next, u, v, sampler);
+    }
     let x = wrap_uv(u, sampler.wrap).mul_add(tex_w as f32, -0.5);
     let y = wrap_uv(v, sampler.wrap).mul_add(tex_h as f32, -0.5);
     // Wrapped UVs put x/y in [-0.5, size - 0.5] (or NaN). Truncation
@@ -3453,6 +3957,82 @@ fn sample_tex_linear<const OPAQUE: bool, const CHANNELS: usize>(
     }))
 }
 
+/// A bilinear lookup without the transparent early-out, so colour from
+/// transparent texels takes part exactly as on a GPU.
+#[inline(always)]
+fn sample_tex_bilinear_raw<const CHANNELS: usize>(
+    tex_data: Texels<'_>,
+    tex_w: usize,
+    tex_h: usize,
+    u: f32,
+    v: f32,
+    sampler: SamplerDesc,
+) -> Option<[f32; CHANNELS]> {
+    let x = wrap_uv(u, sampler.wrap).mul_add(tex_w as f32, -0.5);
+    let y = wrap_uv(v, sampler.wrap).mul_add(tex_h as f32, -0.5);
+    let x0 = x as i32 - i32::from(x < 0.0);
+    let y0 = y as i32 - i32::from(y < 0.0);
+    let fx = clamp01(x - x0 as f32);
+    let fy = clamp01(y - y0 as f32);
+    let ix0 = wrap_index(x0, tex_w, sampler.wrap);
+    let ix1 = wrap_index(x0 + 1, tex_w, sampler.wrap);
+    let iy0 = wrap_index(y0, tex_h, sampler.wrap);
+    let iy1 = wrap_index(y0 + 1, tex_h, sampler.wrap);
+    let colors = [
+        tex_data.pixel::<CHANNELS>(iy0 * tex_w + ix0)?,
+        tex_data.pixel::<CHANNELS>(iy0 * tex_w + ix1)?,
+        tex_data.pixel::<CHANNELS>(iy1 * tex_w + ix0)?,
+        tex_data.pixel::<CHANNELS>(iy1 * tex_w + ix1)?,
+    ];
+    let lerp = |a: f32, b: f32, t: f32| (b - a).mul_add(t, a);
+    Some(std::array::from_fn(|i| {
+        lerp(
+            lerp(colors[0][i], colors[1][i], fx),
+            lerp(colors[2][i], colors[3][i], fx),
+            fy,
+        )
+    }))
+}
+
+/// GL `LINEAR_MIPMAP_LINEAR`: bilinear on two adjacent levels, blended.
+#[cold]
+#[inline(never)]
+fn sample_tex_trilinear<const OPAQUE: bool, const CHANNELS: usize>(
+    tex_data: Texels<'_>,
+    tex_w: usize,
+    tex_h: usize,
+    next: MipNext<'_>,
+    u: f32,
+    v: f32,
+    sampler: SamplerDesc,
+) -> Option<[f32; CHANNELS]> {
+    let upper = sample_tex_bilinear_raw::<CHANNELS>(tex_data, tex_w, tex_h, u, v, sampler)?;
+    let lower_texels = Texels {
+        bytes: next.bytes,
+        half: &[],
+        width: next.width,
+        height: next.height,
+        chain: None,
+        next: None,
+    };
+    let lower = sample_tex_bilinear_raw::<CHANNELS>(
+        lower_texels,
+        next.width.max(1),
+        next.height.max(1),
+        u,
+        v,
+        sampler,
+    )?;
+    let mut color: [f32; CHANNELS] =
+        std::array::from_fn(|i| (lower[i] - upper[i]).mul_add(next.weight, upper[i]));
+    if OPAQUE {
+        color[CHANNELS - 1] = 1.0;
+    } else if color[CHANNELS - 1] == 0.0 {
+        return None;
+    }
+    Some(color)
+}
+
 #[inline(always)]
 fn sample_alpha_linear(
     tex_data: Texels<'_>,
@@ -3473,12 +4053,26 @@ struct Texels<'a> {
     half: &'a [u64],
     width: usize,
     height: usize,
+    /// The texture's mip chain while these are its base level; level
+    /// selection ([`Texels::at_lod`]) consumes it.
+    chain: Option<&'a MipChain>,
+    /// The next smaller level and its weight, for a trilinear lookup.
+    next: Option<MipNext<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct MipNext<'a> {
+    bytes: &'a [u8],
+    width: usize,
+    height: usize,
+    weight: f32,
 }
 
 impl Texture {
     fn texels(&self) -> Texels<'_> {
         Texels {
             half: &self.half_pixels,
+            chain: self.mip_chain.as_deref(),
             ..(&self.image).into()
         }
     }
@@ -3491,6 +4085,57 @@ impl<'a> From<&'a RgbaImage> for Texels<'a> {
             half: &[],
             width: image.width() as usize,
             height: image.height() as usize,
+            chain: None,
+            next: None,
+        }
+    }
+}
+
+impl<'a> Texels<'a> {
+    /// The level (and for linear filtering, the trilinear neighbour) GL picks
+    /// for a draw whose screen-to-texture map is the affine map of `corners`
+    /// (screen x, y and normalised u, v of three vertices). The map is the
+    /// same at every pixel of a sprite or triangle, so the level is too.
+    /// Textures without mips, or samplers without them, are unchanged.
+    #[inline(always)]
+    fn at_lod(self, sampler: SamplerDesc, corners: [[f32; 4]; 3]) -> Self {
+        let Some(chain) = self.chain else {
+            return self;
+        };
+        if !sampler.mipmaps {
+            return Self { chain: None, ..self };
+        }
+        let lambda = triangle_lod(corners, self.width as u32, self.height as u32);
+        let levels = (chain.levels.len() + 1).min(usize::from(u8::MAX)) as u8;
+        let (level, weight) = select_mip(
+            lambda,
+            chain.lod_bias,
+            levels,
+            sampler.filter == SamplerFilter::Linear,
+        );
+        let pick = |level: usize| -> (&'a [u8], usize, usize) {
+            match level.checked_sub(1).and_then(|i| chain.levels.get(i)) {
+                Some(image) => (image.as_raw(), image.width() as usize, image.height() as usize),
+                None => (self.bytes, self.width, self.height),
+            }
+        };
+        let (bytes, width, height) = pick(level);
+        let next = (weight > 0.0).then(|| {
+            let (bytes, width, height) = pick(level + 1);
+            MipNext {
+                bytes,
+                width,
+                height,
+                weight,
+            }
+        });
+        Self {
+            bytes,
+            half: if level == 0 { self.half } else { &[] },
+            width,
+            height,
+            chain: None,
+            next,
         }
     }
 }
@@ -3608,10 +4253,52 @@ fn blend_color(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32; 4] {
     color
 }
 
-fn byte_writer(buffer: &mut [u32]) -> impl FnMut(usize, [f32; 4], BlendMode) + '_ {
+/// A colour attachment the rasterisers blend into.
+trait PixelWriter {
+    /// Blends a straight-alpha colour with one of the engine's blend modes.
+    fn write(&mut self, index: usize, color: [f32; 4], mode: BlendMode);
+    /// Blends a premultiplied colour (theme shader output): `Over` is
+    /// `src + dst * (1 - src.a)`, `Add` is `src + dst`, on colour and alpha.
+    fn write_premultiplied(&mut self, index: usize, color: [f32; 4], blend: ShaderBlend);
+}
+
+/// Test tracers record straight writes only.
+#[cfg(test)]
+impl<F: FnMut(usize, [f32; 4], BlendMode)> PixelWriter for F {
+    #[inline(always)]
+    fn write(&mut self, index: usize, color: [f32; 4], mode: BlendMode) {
+        self(index, color, mode);
+    }
+
+    fn write_premultiplied(&mut self, _: usize, _: [f32; 4], _: ShaderBlend) {
+        unimplemented!("closure writers record straight-alpha writes only");
+    }
+}
+
+#[inline(always)]
+fn blend_premultiplied(dst: [f32; 4], src: [f32; 4], blend: ShaderBlend) -> [f32; 4] {
+    match blend {
+        ShaderBlend::Over => {
+            let inv = 1.0 - src[3];
+            std::array::from_fn(|i| dst[i].mul_add(inv, src[i]))
+        }
+        ShaderBlend::Add => std::array::from_fn(|i| src[i] + dst[i]),
+    }
+}
+
+struct ByteWriter<'a> {
+    buffer: &'a mut [u32],
+}
+
+fn byte_writer(buffer: &mut [u32]) -> ByteWriter<'_> {
+    ByteWriter { buffer }
+}
+
+impl PixelWriter for ByteWriter<'_> {
     // Keep blending and quantization inside the caller's CPU-feature context.
     #[inline(always)]
-    move |index, color, mode| {
+    fn write(&mut self, index: usize, color: [f32; 4], mode: BlendMode) {
+        let buffer = &mut *self.buffer;
         if mode == BlendMode::Alpha && color[3] >= 1.0 {
             buffer[index] = pack_rgba([color[0], color[1], color[2], 1.0]);
             return;
@@ -3621,27 +4308,61 @@ fn byte_writer(buffer: &mut [u32]) -> impl FnMut(usize, [f32; 4], BlendMode) + '
             let _ = buffer[index];
             return;
         }
-        let dst = buffer[index];
-        let dst = [
-            ((dst >> 16) & 255) as f32 * U8_TO_F32,
-            ((dst >> 8) & 255) as f32 * U8_TO_F32,
-            (dst & 255) as f32 * U8_TO_F32,
-            (dst >> 24) as f32 * U8_TO_F32,
-        ];
+        let dst = unpack_rgba(buffer[index]);
         // Normalized attachments clamp fragment inputs before blending.
         buffer[index] = pack_rgba(blend_color(dst, color.map(clamp01), mode));
     }
+
+    #[inline(always)]
+    fn write_premultiplied(&mut self, index: usize, color: [f32; 4], blend: ShaderBlend) {
+        // Normalized attachments clamp fragment outputs before blending.
+        let src = color.map(clamp01);
+        let out = if blend == ShaderBlend::Over && src[3] >= 1.0 {
+            src
+        } else {
+            blend_premultiplied(unpack_rgba(self.buffer[index]), src, blend).map(clamp01)
+        };
+        self.buffer[index] = pack_rgba(out);
+    }
 }
 
-fn half_writer(buffer: &mut [u64], alpha: bool) -> impl FnMut(usize, [f32; 4], BlendMode) + '_ {
+#[inline(always)]
+fn unpack_rgba(pixel: u32) -> [f32; 4] {
+    [
+        ((pixel >> 16) & 255) as f32 * U8_TO_F32,
+        ((pixel >> 8) & 255) as f32 * U8_TO_F32,
+        (pixel & 255) as f32 * U8_TO_F32,
+        (pixel >> 24) as f32 * U8_TO_F32,
+    ]
+}
+
+struct HalfWriter<'a> {
+    buffer: &'a mut [u64],
+    alpha: bool,
+}
+
+const fn half_writer(buffer: &mut [u64], alpha: bool) -> HalfWriter<'_> {
+    HalfWriter { buffer, alpha }
+}
+
+impl PixelWriter for HalfWriter<'_> {
     // Keep half-attachment blending inside the caller's CPU-feature context.
     #[inline(always)]
-    move |index, color, mode| {
-        let mut color = blend_color(unpack_half(buffer[index]), color, mode);
-        if !alpha {
+    fn write(&mut self, index: usize, color: [f32; 4], mode: BlendMode) {
+        let mut color = blend_color(unpack_half(self.buffer[index]), color, mode);
+        if !self.alpha {
             color[3] = 1.0;
         }
-        buffer[index] = pack_half(color);
+        self.buffer[index] = pack_half(color);
+    }
+
+    #[inline(always)]
+    fn write_premultiplied(&mut self, index: usize, color: [f32; 4], blend: ShaderBlend) {
+        let mut color = blend_premultiplied(unpack_half(self.buffer[index]), color, blend);
+        if !self.alpha {
+            color[3] = 1.0;
+        }
+        self.buffer[index] = pack_half(color);
     }
 }
 
@@ -3761,7 +4482,7 @@ fn rasterize_triangle_impl<const LINEAR: bool, const MASK: bool, const OPAQUE: b
     stripe_y_start: usize,
     stripe_y_end: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 ) {
     let Some(bounds) = raster_bounds(
         v0.x.min(v1.x).min(v2.x),
@@ -3813,7 +4534,7 @@ unsafe fn rasterize_triangle_fma<const LINEAR: bool, const MASK: bool, const OPA
     width: usize,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 ) {
     rasterize_triangle_pixels_impl::<LINEAR, MASK, OPAQUE, true>(
         v0, v1, v2, inv_denom, tint, image, sampler, width, bounds, blend, buffer,
@@ -3838,7 +4559,7 @@ fn rasterize_triangle_pixels_impl<
     width: usize,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 ) {
     let (min_x, max_x, min_y, max_y, stripe_start) = bounds;
     let tex_w = image.width.max(1);
@@ -3883,7 +4604,7 @@ fn rasterize_triangle_pixels_impl<
                         if let Some(color) = shade_sprite_pixel::<LINEAR, MASK, OPAQUE>(
                             tex_data, tex_w, tex_h, sampler, u[lane], v[lane], tint, blend,
                         ) {
-                            buffer(row + x as usize + lane, color, blend);
+                            buffer.write(row + x as usize + lane, color, blend);
                         }
                         inside &= inside - 1;
                     }
@@ -3905,7 +4626,7 @@ fn rasterize_triangle_pixels_impl<
             if let Some(color) = shade_sprite_pixel::<LINEAR, MASK, OPAQUE>(
                 tex_data, tex_w, tex_h, sampler, u, v, tint, blend,
             ) {
-                buffer(row + x as usize, color, blend);
+                buffer.write(row + x as usize, color, blend);
             }
         }
     }
@@ -3963,7 +4684,7 @@ fn rasterize_triangle_tex_color_impl<const LINEAR: bool, const MASK: bool, const
     stripe_y_start: usize,
     stripe_y_end: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 
     depth: &mut DepthRows<'_>,
 ) {
@@ -4012,7 +4733,7 @@ unsafe fn rasterize_triangle_tex_color_fma<
     width: usize,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 
     depth: &mut DepthRows<'_>,
 ) {
@@ -4037,7 +4758,7 @@ fn rasterize_triangle_tex_color_pixels_impl<
     width: usize,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 
     depth: &mut DepthRows<'_>,
 ) {
@@ -4110,7 +4831,7 @@ fn rasterize_triangle_tex_color_pixels_impl<
             let sr = if MASK { cr } else { sampled[0] * cr };
             let sg = if MASK { cg } else { sampled[1] * cg };
             let sb = if MASK { cb } else { sampled[2] * cb };
-            buffer(dst_idx, [sr, sg, sb, sa], blend);
+            buffer.write(dst_idx, [sr, sg, sb, sa], blend);
         }
     }
 }
@@ -4122,7 +4843,7 @@ fn rasterize_triangle_color_impl(
     bounds: (i32, i32, i32, i32, i32),
     width: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
 ) {
     let [v0, v1, v2] = vertices;
     let (min_x, max_x, min_y, max_y, stripe_start) = bounds;
@@ -4153,7 +4874,7 @@ fn rasterize_triangle_color_impl(
             }
 
             let dst_idx = row * width + x as usize;
-            buffer(dst_idx, [sr, sg, sb, sa], blend);
+            buffer.write(dst_idx, [sr, sg, sb, sa], blend);
         }
     }
 }
@@ -4214,6 +4935,8 @@ mod tests {
                 mesh_vertices: vec![],
                 tmesh_instances: model.tmesh_instances.clone(),
                 tmesh_geometries: model.tmesh_geometries.clone(),
+                shader_vertices: Vec::new(),
+                shader_params: Vec::new(),
                 ops: model.ops.clone(),
             }],
             ..model.clone()
@@ -4381,6 +5104,8 @@ mod tests {
             mesh_vertices: vec![],
             tmesh_instances: vec![],
             tmesh_geometries: vec![],
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: vec![],
         };
         frame.tmesh_instances = vec![TexturedMeshInstanceRaw::new(
@@ -4449,6 +5174,8 @@ mod tests {
             .to_vec(),
             tmesh_instances: vec![],
             tmesh_geometries: vec![],
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: vec![
                 DrawOp::Mesh(MeshRun {
                     vertex_start: 0,
@@ -4904,6 +5631,8 @@ mod tests {
                 .to_vec(),
                 tmesh_instances: Vec::new(),
                 tmesh_geometries: Vec::new(),
+                shader_vertices: Vec::new(),
+                shader_params: Vec::new(),
                 ops: vec![DrawOp::Mesh(MeshRun {
                     vertex_start: 0,
                     vertex_count: 6,
@@ -4916,6 +5645,8 @@ mod tests {
             mesh_vertices: Vec::new(),
             tmesh_instances: Vec::new(),
             tmesh_geometries: Vec::new(),
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: Vec::new(),
         };
         for (width, height) in [(40, 24), (80, 16)] {
@@ -5020,6 +5751,7 @@ mod tests {
             opaque: false,
             yuv420: false,
             half_pixels: Vec::new(),
+            mip_chain: None,
         };
         let gradient = texture(RgbaImage::from_fn(128, 128, |x, y| {
             deadlib_image::Rgba([(x * 2) as u8, (y * 2) as u8, 0, 255])
@@ -5228,12 +5960,12 @@ mod tests {
                 for alpha in modes {
                     // Each pass blends over the retained previous pass.
                     for index in 0..expected.len() {
-                        byte_writer(&mut target.pixels)(
+                        byte_writer(&mut target.pixels).write(
                             index,
                             [0.2, 0.4, 0.7, 0.3],
                             BlendMode::Alpha,
                         );
-                        byte_writer(&mut expected)(index, [0.2, 0.4, 0.7, 0.3], BlendMode::Alpha);
+                        byte_writer(&mut expected).write(index, [0.2, 0.4, 0.7, 0.3], BlendMode::Alpha);
                     }
                     if !alpha {
                         for pixel in &mut expected {
@@ -5778,6 +6510,8 @@ mod tests {
                 )
             })
             .to_vec(),
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: (0..3)
                 .map(|i| {
                     DrawOp::TexturedMesh(TexturedMeshRun {
@@ -6045,6 +6779,8 @@ mod tests {
                                 [0.0; 2],
                                 false,
                             )],
+                            shader_vertices: Vec::new(),
+                            shader_params: Vec::new(),
                             ops: vec![DrawOp::TexturedMesh(TexturedMeshRun {
                                 sampler,
                                 additive_texture: 0,
@@ -6176,6 +6912,8 @@ mod tests {
                 )
             })
             .to_vec(),
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: vec![
                 run(0, 2, true, false),
                 run(1, 1, false, false),
@@ -6921,6 +7659,8 @@ mod tests {
                 vertices: TexturedMeshVertices::Shared(textured_vertices),
                 cache_key: INVALID_TMESH_CACHE_KEY,
             }],
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: vec![
                 DrawOp::Mesh(MeshRun {
                     vertex_start: 0,
@@ -7026,6 +7766,7 @@ mod tests {
                 opaque: false,
                 yuv420: false,
                 half_pixels: Vec::new(),
+                mip_chain: None,
             },
             lookups: AtomicUsize::new(0),
         }
@@ -7040,3 +7781,338 @@ mod sprite_prepare_performance;
 
 #[cfg(test)]
 mod worker_pool_performance;
+
+#[cfg(test)]
+mod shader_tests {
+    use super::*;
+    use deadlib_render_core::{
+        INVALID_TEXTURE_HANDLE, MeshRun, MeshVertex, render_target_texture_handle,
+        shader::{ShaderParams, ShaderRun, ShaderVertex},
+    };
+    use deadlib_image::Rgba;
+
+    const SIZE: u32 = 64;
+    const TEXTURE: TextureHandle = 7;
+
+    struct Textures(Vec<(TextureHandle, Texture)>);
+
+    impl TextureLookup for Textures {
+        fn software_texture(&self, handle: TextureHandle) -> Option<&Texture> {
+            self.0.iter().find(|(h, _)| *h == handle).map(|(_, t)| t)
+        }
+    }
+
+    fn ortho(size: f32) -> Matrix4 {
+        // Engine space: pixels, y up.
+        Matrix4::orthographic_rh_gl(0.0, size, 0.0, size, -1.0, 1.0)
+    }
+
+    /// Two triangles over `[lo, hi]` squared, `local` 0-1 from the
+    /// bottom-left corner.
+    fn quad(lo: f32, hi: f32, tint: [f32; 4]) -> Vec<ShaderVertex> {
+        let corner = |x: f32, y: f32| ShaderVertex {
+            pos: [lo + (hi - lo) * x, lo + (hi - lo) * y],
+            local: [x, y],
+            tint,
+        };
+        vec![
+            corner(0.0, 0.0),
+            corner(1.0, 0.0),
+            corner(1.0, 1.0),
+            corner(0.0, 0.0),
+            corner(1.0, 1.0),
+            corner(0.0, 1.0),
+        ]
+    }
+
+    fn run(shader: ShaderId, textures: [TextureHandle; 2]) -> DrawOp {
+        DrawOp::Shader(ShaderRun {
+            shader,
+            vertex_start: 0,
+            vertex_count: 6,
+            params: 0,
+            textures,
+            blend: ShaderBlend::Over,
+            camera: 0,
+        })
+    }
+
+    fn frame(clear: [f32; 4], tint: [f32; 4], op: DrawOp) -> RenderFrame {
+        let mut params: ShaderParams = [[0.0; 4]; 8];
+        params[0] = [0.25, 0.5, 0.75, 1.0];
+        RenderFrame {
+            clear_color: clear,
+            render_targets: Vec::new(),
+            cameras: Vec::new(),
+            sprite_instances: Vec::new(),
+            mesh_vertices: Vec::new(),
+            tmesh_instances: Vec::new(),
+            tmesh_geometries: Vec::new(),
+            shader_vertices: quad(16.0, 48.0, tint),
+            shader_params: vec![params],
+            ops: vec![op],
+        }
+    }
+
+    fn register(state: &mut State, name: &str, cpu: CpuShade) -> ShaderId {
+        let id = ShaderId::named(name);
+        register_shader(
+            state,
+            &ShaderSource {
+                id,
+                name: name.to_owned(),
+                wgsl: String::new(),
+                cpu,
+            },
+        );
+        id
+    }
+
+    fn render(state: &mut State, frame: &RenderFrame, textures: &Textures) -> RgbaImage {
+        draw(state, frame, textures, false).unwrap();
+        capture_frame(state).unwrap()
+    }
+
+    /// Screen pixels the quad covers: engine 16..48 on both axes.
+    fn inside(x: u32, y: u32) -> bool {
+        (16..48).contains(&x) && (16..48).contains(&y)
+    }
+
+    #[test]
+    fn capabilities_report_custom_shaders() {
+        assert!(capabilities().custom_shaders);
+    }
+
+    #[test]
+    fn opaque_shader_covers_exactly_its_quad_in_every_stripe_mode() {
+        let seen_px = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = seen_px.clone();
+        for threads in [1, 4] {
+            let mut state = init_headless(SIZE, SIZE, ortho(SIZE as f32));
+            set_thread_hint(&mut state, Some(threads));
+            let seen = seen.clone();
+            let id = register(
+                &mut state,
+                "test/red",
+                Arc::new(move |f: &CpuFrag<'_>| {
+                    assert_eq!(f.params[0], [0.25, 0.5, 0.75, 1.0]);
+                    assert!((0.0..=1.0).contains(&f.local[0]) && (0.0..=1.0).contains(&f.local[1]));
+                    assert!((16.0..=48.0).contains(&f.world[0]));
+                    seen.lock().unwrap().push(f.world_px);
+                    [1.0, 0.0, 0.0, 1.0]
+                }),
+            );
+            let image = render(
+                &mut state,
+                &frame([0.0; 4], [1.0; 4], run(id, [INVALID_TEXTURE_HANDLE; 2])),
+                &Textures(Vec::new()),
+            );
+            for (x, y, pixel) in image.enumerate_pixels() {
+                let expected = if inside(x, y) { [255, 0, 0, 255] } else { [0; 4] };
+                assert_eq!(pixel.0, expected, "{threads} threads, {x},{y}");
+            }
+        }
+        let seen = seen_px.lock().unwrap();
+        // Two runs, each pixel once: shared diagonal pixels are not shaded twice.
+        assert_eq!(seen.len(), 2 * 32 * 32);
+        assert!(seen.iter().all(|px| (px - 1.0).abs() < 1e-5), "world_px");
+    }
+
+    #[test]
+    fn world_px_follows_the_canvas_to_pixel_scale() {
+        // A 128-unit canvas on 64 pixels: two units per pixel.
+        let seen_px = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = seen_px.clone();
+        let mut state = init_headless(SIZE, SIZE, ortho(128.0));
+        let id = register(
+            &mut state,
+            "test/px",
+            Arc::new(move |f: &CpuFrag<'_>| {
+                seen.lock().unwrap().push(f.world_px);
+                [1.0; 4]
+            }),
+        );
+        render(
+            &mut state,
+            &frame([0.0; 4], [1.0; 4], run(id, [INVALID_TEXTURE_HANDLE; 2])),
+            &Textures(Vec::new()),
+        );
+        let seen = seen_px.lock().unwrap();
+        assert_eq!(seen.len(), 16 * 16);
+        assert!(seen.iter().all(|px| (px - 2.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn zero_alpha_output_adds_light_under_over() {
+        let mut state = init_headless(SIZE, SIZE, ortho(SIZE as f32));
+        let id = register(&mut state, "test/glow", Arc::new(|_: &CpuFrag<'_>| [0.2, 0.2, 0.2, 0.0]));
+        let image = render(
+            &mut state,
+            &frame([0.0, 0.0, 1.0, 1.0], [1.0; 4], run(id, [INVALID_TEXTURE_HANDLE; 2])),
+            &Textures(Vec::new()),
+        );
+        assert_eq!(image.get_pixel(32, 32).0, [51, 51, 255, 255]);
+        assert_eq!(image.get_pixel(4, 4).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn tint_alpha_scales_premultiplied_output() {
+        let mut state = init_headless(SIZE, SIZE, ortho(SIZE as f32));
+        let id = register(&mut state, "test/red", Arc::new(|_: &CpuFrag<'_>| [1.0, 0.0, 0.0, 1.0]));
+        let image = render(
+            &mut state,
+            &frame([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.5], run(id, [INVALID_TEXTURE_HANDLE; 2])),
+            &Textures(Vec::new()),
+        );
+        assert_eq!(image.get_pixel(32, 32).0, [128, 0, 0, 255]);
+        // Tint colour multiplies too, and add blending keeps what is below.
+        let mut frame = frame(
+            [0.0, 0.0, 1.0, 1.0],
+            [0.5, 1.0, 1.0, 1.0],
+            run(id, [INVALID_TEXTURE_HANDLE; 2]),
+        );
+        if let DrawOp::Shader(run) = &mut frame.ops[0] {
+            run.blend = ShaderBlend::Add;
+        }
+        let image = render(&mut state, &frame, &Textures(Vec::new()));
+        assert_eq!(image.get_pixel(32, 32).0, [128, 0, 255, 255]);
+    }
+
+    #[test]
+    fn unknown_shader_draws_nothing() {
+        let mut state = init_headless(SIZE, SIZE, ortho(SIZE as f32));
+        let image = render(
+            &mut state,
+            &frame([0.0; 4], [1.0; 4], run(ShaderId::named("nope"), [INVALID_TEXTURE_HANDLE; 2])),
+            &Textures(Vec::new()),
+        );
+        assert!(image.pixels().all(|p| p.0 == [0; 4]));
+    }
+
+    #[test]
+    fn reregistering_replaces_the_shader() {
+        let mut state = init_headless(SIZE, SIZE, ortho(SIZE as f32));
+        register(&mut state, "test/swap", Arc::new(|_: &CpuFrag<'_>| [1.0, 0.0, 0.0, 1.0]));
+        let id = register(&mut state, "test/swap", Arc::new(|_: &CpuFrag<'_>| [0.0, 1.0, 0.0, 1.0]));
+        assert_eq!(state.shaders.len(), 1);
+        let image = render(
+            &mut state,
+            &frame([0.0; 4], [1.0; 4], run(id, [INVALID_TEXTURE_HANDLE; 2])),
+            &Textures(Vec::new()),
+        );
+        assert_eq!(image.get_pixel(32, 32).0, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn sample_reads_textures_top_left_origin_and_white_for_invalid() {
+        let image = RgbaImage::from_fn(2, 2, |x, y| match (x, y) {
+            (0, 0) => Rgba([255, 0, 0, 255]),
+            (1, 0) => Rgba([0, 255, 0, 255]),
+            (0, 1) => Rgba([0, 0, 255, 255]),
+            _ => Rgba([255, 255, 0, 255]),
+        });
+        let textures = Textures(vec![(TEXTURE, create_texture(&image, SamplerDesc::default()).unwrap())]);
+        let mut state = init_headless(SIZE, SIZE, ortho(SIZE as f32));
+        // Left half of the quad reads texel centres by local position
+        // (local y up, UV y down); the right half reads slot 1 (white).
+        let id = register(
+            &mut state,
+            "test/sample",
+            Arc::new(|f: &CpuFrag<'_>| {
+                let u = if f.local[0] < 0.5 { 0.25 } else { 0.75 };
+                let v = if f.local[1] < 0.5 { 0.75 } else { 0.25 };
+                let slot = usize::from(f.local[0] >= 0.5 && f.local[1] >= 0.5);
+                (f.sample)(slot, [u, v])
+            }),
+        );
+        let out = render(
+            &mut state,
+            &frame([0.0; 4], [1.0; 4], run(id, [TEXTURE, INVALID_TEXTURE_HANDLE])),
+            &textures,
+        );
+        // Screen y down: the top-left quarter of the quad is local (<0.5, >=0.5).
+        assert_eq!(out.get_pixel(20, 20).0, [255, 0, 0, 255]);
+        assert_eq!(out.get_pixel(20, 44).0, [0, 0, 255, 255]);
+        assert_eq!(out.get_pixel(44, 44).0, [255, 255, 0, 255]);
+        assert_eq!(out.get_pixel(44, 20).0, [255; 4]);
+        // Bilinear between texel centres, clamped at the edge.
+        let id = register(
+            &mut state,
+            "test/sample",
+            Arc::new(|f: &CpuFrag<'_>| {
+                let c = (f.sample)(0, [0.5, -3.0]);
+                [c[0], c[1], c[2], 1.0]
+            }),
+        );
+        let out = render(
+            &mut state,
+            &frame([0.0; 4], [1.0; 4], run(id, [TEXTURE, INVALID_TEXTURE_HANDLE])),
+            &textures,
+        );
+        assert_eq!(out.get_pixel(32, 32).0, [128, 128, 0, 255]);
+    }
+
+    #[test]
+    fn shaders_draw_into_render_targets_and_sample_them() {
+        let mut state = init_headless(SIZE, SIZE, ortho(SIZE as f32));
+        let green = register(&mut state, "test/green", Arc::new(|_: &CpuFrag<'_>| [0.0, 1.0, 0.0, 1.0]));
+        let copy = register(
+            &mut state,
+            "test/copy",
+            Arc::new(|f: &CpuFrag<'_>| (f.sample)(0, [f.local[0], 1.0 - f.local[1]])),
+        );
+        let target = render_target_texture_handle(3);
+        let mut frame = frame([0.0; 4], [1.0; 4], run(copy, [target, INVALID_TEXTURE_HANDLE]));
+        // The target is 8x8 engine units; the shader fills its left half.
+        let mut left = quad(0.0, 8.0, [1.0; 4]);
+        for v in &mut left {
+            v.pos[0] *= 0.5;
+        }
+        frame.render_targets.push(RenderTargetFrame {
+            texture_handle: target,
+            width: 8,
+            height: 8,
+            viewport: [8, 8],
+            float_color: false,
+            alpha: true,
+            depth: false,
+            preserve: false,
+            cameras: vec![ortho(8.0)],
+            sprite_instances: Vec::new(),
+            mesh_vertices: Vec::new(),
+            tmesh_instances: Vec::new(),
+            tmesh_geometries: Vec::new(),
+            shader_vertices: left,
+            shader_params: vec![[[0.0; 4]; 8]],
+            ops: vec![run(green, [INVALID_TEXTURE_HANDLE; 2])],
+        });
+        let out = render(&mut state, &frame, &Textures(Vec::new()));
+        let rt = &state.offscreen_targets[0].texture.image;
+        assert_eq!(rt.get_pixel(1, 1).0, [0, 255, 0, 255]);
+        assert_eq!(rt.get_pixel(6, 1).0, [0, 0, 0, 0]);
+        assert_eq!(out.get_pixel(18, 32).0, [0, 255, 0, 255]);
+        assert_eq!(out.get_pixel(46, 32).0, [0, 0, 0, 0]);
+        // A mesh still draws in the same pass as a shader run.
+        frame.render_targets.clear();
+        frame.mesh_vertices = [(0.0, 0.0), (8.0, 0.0), (0.0, 8.0)]
+            .map(|(x, y)| MeshVertex { pos: [x, y], color: [1.0; 4] })
+            .to_vec();
+        frame.ops.push(DrawOp::Mesh(MeshRun {
+            vertex_start: 0,
+            vertex_count: 3,
+            blend: BlendMode::Alpha,
+            camera: 0,
+        }));
+        let out = render(&mut state, &frame, &Textures(Vec::new()));
+        assert_eq!(out.get_pixel(1, 62).0, [255; 4]);
+    }
+
+    #[test]
+    fn half_targets_blend_premultiplied_without_clamping() {
+        let mut pixels = vec![pack_half([0.5, 0.5, 0.5, 1.0])];
+        let mut writer = half_writer(&mut pixels, true);
+        writer.write_premultiplied(0, [1.0, 0.0, 0.0, 0.5], ShaderBlend::Over);
+        writer.write_premultiplied(0, [1.0, 0.0, 0.0, 0.0], ShaderBlend::Add);
+        assert_eq!(unpack_half(pixels[0]), [2.25, 0.25, 0.25, 1.0]);
+    }
+}

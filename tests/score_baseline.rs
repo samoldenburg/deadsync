@@ -16,6 +16,7 @@ const fn entry(score: f64) -> LeaderboardEntry {
         is_rival: false,
         is_self: false,
         is_fail: false,
+        server_grade: None,
     }
 }
 

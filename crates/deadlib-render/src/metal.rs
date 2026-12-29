@@ -299,6 +299,8 @@ impl Scratch {
                     blend: blend(r.blend),
                     camera: r.camera,
                 }),
+                // No theme shaders here (capabilities say so).
+                DrawOp::Shader(_) => continue,
                 DrawOp::TexturedMesh(r) => {
                     let Some(source) = source.get(r.geometry as usize) else {
                         continue;

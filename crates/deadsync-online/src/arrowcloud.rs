@@ -18,7 +18,7 @@ use deadsync_score::{
     ArrowCloudAutosubmitLog, ArrowCloudAutosubmitLogLevel, ArrowCloudAutosubmitPlayerAction,
     ArrowCloudAutosubmitPlayerInput, ArrowCloudAutosubmitSessionDecision,
     ArrowCloudAutosubmitSessionInput, ArrowCloudBulkChunkResult, ArrowCloudBulkImportRunEvent,
-    ArrowCloudLeaderboard, ArrowCloudPaneKind, ArrowCloudScore, ArrowCloudScores,
+    ArrowCloudLeaderboard, ArrowCloudPaneKind, ArrowCloudScore, ArrowCloudScores, ArrowCloudServerGrade,
     ArrowCloudSubmitStats, ArrowCloudSubmitUiStatus, ArrowCloudUserContext, LeaderboardEntry,
     LeaderboardPane, RejectReason, SUBMIT_RETRY_MAX_ATTEMPTS, ScoreBulkImportSummary,
     ScoreImportEndpoint, ScoreImportProgress, SubmitRetryState,
@@ -1633,14 +1633,18 @@ pub fn leaderboard_entry_from_api(
             is_rival,
         );
     }
-    arrowcloud_leaderboard_entry(
-        entry.rank,
-        entry.alias,
-        entry.score,
-        entry.date,
-        is_self,
-        is_rival,
-    )
+    let server_grade = entry.grade.as_deref().and_then(ArrowCloudServerGrade::from_server_str);
+    LeaderboardEntry {
+        server_grade,
+        ..arrowcloud_leaderboard_entry(
+            entry.rank,
+            entry.alias,
+            entry.score,
+            entry.date,
+            is_self,
+            is_rival,
+        )
+    }
 }
 
 /// Split one leaderboards response into its known boards in the server's
@@ -3067,6 +3071,37 @@ mod tests {
         assert!(pane.has_next);
         assert_eq!(pane.scores[0].rank, 7);
         assert_eq!(pane.scores[0].score, 98.31);
+        assert_eq!(pane.scores[0].grade, None, "an older server without grades still parses");
+    }
+
+    #[test]
+    fn leaderboard_rows_keep_the_server_grade() {
+        let raw = r#"{"leaderboards": [{"type": "EX", "scores": [
+            {"rank": "1", "score": "100.00", "grade": "Quint", "alias": "A"},
+            {"rank": "2", "score": "97.31", "grade": "Twostar", "alias": "B"},
+            {"rank": "3", "score": "88.10", "grade": "n/a", "alias": "C"}
+        ]}]}"#;
+        let decoded: ArrowCloudLeaderboardsApiResponse =
+            json::decode_str(raw).expect("deserialize");
+        let grades: Vec<_> = decoded
+            .leaderboards
+            .into_iter()
+            .next()
+            .expect("pane")
+            .scores
+            .into_iter()
+            .map(|entry| {
+                leaderboard_entry_from_api(ArrowCloudPaneKind::Ex, entry, false, false).server_grade
+            })
+            .collect();
+        assert_eq!(
+            grades,
+            vec![
+                Some(ArrowCloudServerGrade::Quint),
+                Some(ArrowCloudServerGrade::Twostar),
+                None
+            ]
+        );
     }
 
     #[test]
@@ -3105,6 +3140,7 @@ mod tests {
                         user_id: "self".to_string(),
                         is_rival: false,
                         is_self: false,
+                        grade: None,
                     }],
                     page: 1,
                     has_next: true,
@@ -3218,6 +3254,7 @@ mod tests {
                     user_id: "top".to_string(),
                     is_rival: false,
                     is_self: false,
+                    grade: None,
                 }],
                 page: 1,
                 has_next: true,
@@ -3234,6 +3271,7 @@ mod tests {
                         user_id: "self".to_string(),
                         is_rival: false,
                         is_self: false,
+                        grade: None,
                     },
                     ArrowCloudLeaderboardEntry {
                         rank: 91,
@@ -3243,6 +3281,7 @@ mod tests {
                         user_id: "rival".to_string(),
                         is_rival: false,
                         is_self: false,
+                        grade: None,
                     },
                 ],
                 page: 4,
@@ -3288,6 +3327,7 @@ mod tests {
                     user_id: "rival-id".to_string(),
                     is_rival: true,
                     is_self: false,
+                    grade: None,
                 },
                 ArrowCloudLeaderboardEntry {
                     rank: 7,
@@ -3297,6 +3337,7 @@ mod tests {
                     user_id: "self-id".to_string(),
                     is_rival: false,
                     is_self: true,
+                    grade: None,
                 },
             ],
             page: 1,

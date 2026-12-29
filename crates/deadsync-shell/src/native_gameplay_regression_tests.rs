@@ -364,6 +364,7 @@ fn foreground_marker_draw(frame: &deadlib_render_core::RenderFrame) -> usize {
         .ops
         .iter()
         .position(|op| match op {
+            DrawOp::Shader(_) => false,
             DrawOp::Sprite(run) => frame.sprite_instances
                 [run.instance_start as usize..(run.instance_start + run.instance_count) as usize]
                 .iter()

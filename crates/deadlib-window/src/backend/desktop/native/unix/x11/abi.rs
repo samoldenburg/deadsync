@@ -134,7 +134,8 @@ pub(super) struct Key {
     root: Id,
     subwindow: Id,
     pub time: Id,
-    coords: [i32; 4],
+    /// Pointer in the window, then on the root window.
+    pub coords: [i32; 4],
     pub state: u32,
     pub code: u32,
 }

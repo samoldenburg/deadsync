@@ -14,7 +14,7 @@ pub(super) fn rasterize_environment(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl PixelWriter,
     depth: &mut DepthRows<'_>,
 ) -> u32 {
     let texture_uvs = deadlib_render_core::textured_mesh_uv_mapper(instance);
@@ -151,7 +151,7 @@ pub(super) fn rasterize_environment(
                     if !depth.test(index, z) {
                         continue;
                     }
-                    buffer(index, color, blend);
+                    buffer.write(index, color, blend);
                 }
             }
         }

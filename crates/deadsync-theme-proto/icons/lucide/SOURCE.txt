@@ -1,0 +1,12 @@
+Lucide icons, vendored for Proto's icon atlases.
+
+Package:  lucide-static 1.77.0 (https://github.com/lucide-icons/lucide)
+Tarball:  https://registry.npmjs.org/lucide-static/-/lucide-static-1.77.0.tgz
+Integrity: sha512-v+BzpQrjlwDRWPDzzAu5IFhOkI6jVKb91fsjw1ZSS7Tsb2YvRX5olRN0DXGW99LF2wV4fycuTf5aPOMC62ZW0g==
+License:  ISC, with Feather-derived icons under MIT; see LICENSE (copied verbatim).
+
+The SVGs here are unmodified copies of package/icons/<name>.svg. Only the
+icons Proto uses are kept. examples/bake_icons.rs rasterizes them into
+assets/graphics/proto/icons/; the list and atlas order live in
+src/icon_set.rs. To add an icon: copy its SVG here from the same release,
+add it to icon_set.rs, and re-run the baker.

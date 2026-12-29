@@ -320,6 +320,10 @@ pub const WM_EXITSIZEMOVE: u32 = 0x232;
 pub const WM_KEYFIRST: u32 = 0x100;
 pub const WM_KEYLAST: u32 = 0x109;
 pub const WM_KILLFOCUS: u32 = 0x8;
+pub const WM_LBUTTONDOWN: u32 = 0x201;
+pub const WM_LBUTTONUP: u32 = 0x202;
+pub const WM_MOUSEMOVE: u32 = 0x200;
+pub const WM_MOUSEWHEEL: u32 = 0x20a;
 pub const WM_NCACTIVATE: u32 = 0x86;
 pub const WM_NCCREATE: u32 = 0x81;
 pub const WM_NCDESTROY: u32 = 0x82;
@@ -489,9 +493,11 @@ unsafe extern "system" {
         flags: u32,
     ) -> BOOL;
     pub fn RegisterClassW(lpwndclass: *const WNDCLASSW) -> u16;
+    pub fn ReleaseCapture() -> BOOL;
     pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
     pub fn ScreenToClient(hwnd: HWND, lppoint: *mut POINT) -> BOOL;
     pub fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+    pub fn SetCapture(hwnd: HWND) -> HWND;
     pub fn SetCursor(hcursor: *mut c_void) -> *mut c_void;
     pub fn SetProcessDPIAware() -> BOOL;
     pub fn SetWindowPlacement(hwnd: HWND, lpwndpl: *const WINDOWPLACEMENT) -> BOOL;

@@ -129,6 +129,8 @@ fn frame(count: usize, batches: usize) -> RenderFrame {
         mesh_vertices: vec![],
         tmesh_instances: vec![],
         tmesh_geometries: vec![],
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![],
     };
     let blends = [

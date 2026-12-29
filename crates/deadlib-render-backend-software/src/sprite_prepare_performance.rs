@@ -199,6 +199,7 @@ fn textures(filter: SamplerFilter, wrap: SamplerWrap) -> Textures {
         opaque: false,
         yuv420: false,
         half_pixels: Vec::new(),
+        mip_chain: None,
     })
 }
 
@@ -211,6 +212,8 @@ fn frame(count: usize, kind: Kind) -> RenderFrame {
         mesh_vertices: Vec::new(),
         tmesh_instances: Vec::new(),
         tmesh_geometries: Vec::new(),
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![DrawOp::Sprite(SpriteRun {
             instance_start: 0,
             instance_count: count as u32,
@@ -327,7 +330,7 @@ fn packed_sprite_raster_preserves_pixel_order_and_color_bits() {
             53,
             bounds,
             blend,
-            &mut |index, color, _| scalar.push((index, color.map(f32::to_bits))),
+            &mut |index: usize, color: [f32; 4], _: BlendMode| scalar.push((index, color.map(f32::to_bits))),
         );
         // SAFETY: the test verified FMA support above.
         unsafe {
@@ -342,7 +345,7 @@ fn packed_sprite_raster_preserves_pixel_order_and_color_bits() {
                 53,
                 bounds,
                 blend,
-                &mut |index, color, _| packed.push((index, color.map(f32::to_bits))),
+                &mut |index: usize, color: [f32; 4], _: BlendMode| packed.push((index, color.map(f32::to_bits))),
             );
         }
         assert!(!scalar.is_empty());

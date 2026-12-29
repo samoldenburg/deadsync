@@ -86,6 +86,8 @@ mod backend {
                         half,
                         width: 7,
                         height: 5,
+                        chain: None,
+                        next: None,
                     };
                     for wrap in [SamplerWrap::Clamp, SamplerWrap::Repeat] {
                         for filter in [SamplerFilter::Nearest, SamplerFilter::Linear] {
@@ -119,6 +121,8 @@ mod backend {
                 half: &half,
                 width: 256,
                 height: 256,
+                chain: None,
+                next: None,
             };
             for filter in [SamplerFilter::Nearest, SamplerFilter::Linear] {
                 let sampler = SamplerDesc {

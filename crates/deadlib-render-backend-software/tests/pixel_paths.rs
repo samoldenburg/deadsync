@@ -48,7 +48,7 @@ mod backend {
         fn half_candidate(
             buffer: &mut [u64],
             alpha: bool,
-        ) -> impl FnMut(usize, [f32; 4], BlendMode) + '_ {
+        ) -> impl PixelWriter + '_ {
             half_writer(buffer, alpha)
         }
 
@@ -180,6 +180,8 @@ mod backend {
                 half: &[],
                 width: 2,
                 height: 2,
+                chain: None,
+                next: None,
             };
             rasterize_triangle_tex_color(
                 &black_box(vertices[0]),

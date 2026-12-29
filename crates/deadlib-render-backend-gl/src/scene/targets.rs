@@ -159,7 +159,7 @@ impl Target {
             (g.bind_texture)(gl::TEXTURE_2D, self.texture);
         }
         let wanted = reference.sampler(Sampler::default(), mesh, override_sampler);
-        apply_sampler(g, &mut self.sampler, wanted);
+        apply_sampler(g, &mut self.sampler, wanted, false);
     }
 }
 

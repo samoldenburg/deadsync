@@ -66,6 +66,9 @@ pub struct ArrowCloudLeaderboardEntry {
     pub is_rival: bool,
 
     pub is_self: bool,
+    /// The server's grade for the row on this board's grading system
+    /// (`"Quad"`, `"S+"`, ..., `"F"`; `"n/a"` when it has none).
+    pub grade: Option<String>,
 }
 
 #[derive(Debug)]
@@ -129,6 +132,7 @@ json_decode_struct!(impl<'de> ArrowCloudLeaderboardEntry, "ArrowCloudLeaderboard
     user_id: default => "userId",
     is_rival: default => "isRival",
     is_self: default => "isSelf",
+    grade: default => "grade",
 });
 
 json_decode_struct!(impl<'de> ArrowCloudUserApiResponse, "ArrowCloudUserApiResponse", {

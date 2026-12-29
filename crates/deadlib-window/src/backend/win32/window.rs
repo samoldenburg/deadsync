@@ -1,6 +1,7 @@
 use super::event_loop::{DESTROY_WINDOW, Event, Shared};
 use super::{MonitorHandle, NotSupportedError, OsError, VideoModeHandle, dpi, keyboard, monitor};
 use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
+use crate::event::MouseEvent;
 use crate::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
@@ -682,7 +683,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
     }
-    // Ignored messages do not touch Rust state (especially WM_MOUSEMOVE).
+    // Ignored messages do not touch Rust state (especially WM_MOUSEMOVE,
+    // which only an application that asked for mouse events handles).
     if !matches!(
         msg,
         WM_NCDESTROY
@@ -709,7 +711,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             | WM_DEADCHAR
             | WM_SYSDEADCHAR
             | WM_SYSCOMMAND
-    ) {
+    ) && !(crate::event::mouse_events()
+        && matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL))
+    {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const State;
@@ -933,6 +937,32 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if let Some(event) = event {
                 state.emit(hwnd, event);
             }
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            let position = PhysicalPosition::new(
+                i32::from(lp as u32 as u16 as i16),
+                i32::from((lp as u32 >> 16) as u16 as i16),
+            );
+            state.emit(hwnd, Event::Mouse(MouseEvent::Moved(position)));
+            return 0;
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let pressed = msg == WM_LBUTTONDOWN;
+            // Capture, so a drag off the window still ends in a release.
+            unsafe {
+                if pressed {
+                    SetCapture(hwnd);
+                } else {
+                    ReleaseCapture();
+                }
+            }
+            state.emit(hwnd, Event::Mouse(MouseEvent::Button { pressed }));
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            let notches = f32::from((wp as u32 >> 16) as u16 as i16) / 120.0;
+            state.emit(hwnd, Event::Mouse(MouseEvent::Wheel(notches)));
             return 0;
         }
         WM_SYSCOMMAND

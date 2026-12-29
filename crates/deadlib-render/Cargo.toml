@@ -8,6 +8,8 @@ license = "GPL-3.0"
 offline-screenshot = ["deadlib-render-backend-vulkan/offline-screenshot"]
 
 [dependencies]
+# WGSL theme shaders to GLSL; see `opengl/theme_shader.rs`.
+naga = { version = "30.0.1", features = ["wgsl-in", "glsl-out"] }
 deadlib-log = { path = "../deadlib-log" }
 deadlib-render-backend-gl = { path = "../deadlib-render-backend-gl" }
 deadlib-render-core = { path = "../deadlib-render-core" }

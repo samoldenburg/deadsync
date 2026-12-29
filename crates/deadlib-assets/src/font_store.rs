@@ -1,4 +1,4 @@
-use deadlib_present::font::{self, Font, FontMap};
+use deadlib_present::font::{self, Font, FontMap, Glyph};
 
 pub struct FontStore {
     fonts: FontMap,
@@ -32,6 +32,30 @@ impl FontStore {
         if changed {
             font::refresh_chain_keys(&mut self.fonts);
         }
+    }
+
+    /// Add glyphs to fonts that are already registered, for glyphs made
+    /// after load (see [`crate::glyph_cache`]). An existing mapping is
+    /// replaced. Each touched font gets a new cache tag, so cached text
+    /// layouts through it (directly or as a fallback) are rebuilt. Glyphs
+    /// for unknown fonts are dropped. Returns how many were added.
+    pub fn add_glyphs<'a>(
+        &mut self,
+        glyphs: impl IntoIterator<Item = (&'a str, char, Glyph)>,
+    ) -> usize {
+        let mut added = 0;
+        for (name, ch, glyph) in glyphs {
+            let Some(font) = self.fonts.get_mut(name) else {
+                continue;
+            };
+            font.glyph_map.insert(ch, glyph);
+            font.cache_tag = 0;
+            added += 1;
+        }
+        if added > 0 {
+            font::refresh_chain_keys(&mut self.fonts);
+        }
+        added
     }
 
     #[inline(always)]
@@ -69,7 +93,7 @@ impl Default for FontStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deadlib_present::font::{Glyph, GlyphMap, find_glyph};
+    use deadlib_present::font::{GlyphMap, find_glyph};
     use std::{collections::HashMap, sync::Arc};
 
     fn test_font() -> Font {
@@ -140,5 +164,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn add_glyphs_extends_font_and_invalidates_chain() {
+        let mut primary = test_font();
+        primary.fallback_font_name = Some("fallback");
+        let mut store = FontStore::new();
+        store.register_fonts([("primary", primary), ("fallback", test_font())]);
+        let before = store.fonts().get("primary").unwrap().chain_key;
+
+        let added = store.add_glyphs([("fallback", '\u{65e5}', glyph(9)), ("missing", 'x', glyph(1))]);
+
+        assert_eq!(added, 1);
+        let primary = store.fonts().get("primary").unwrap();
+        assert_ne!(primary.chain_key, before);
+        assert_eq!(
+            find_glyph(primary, '\u{65e5}', store.fonts()).map(|g| g.advance_i32),
+            Some(9)
+        );
     }
 }

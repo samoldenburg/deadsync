@@ -5,7 +5,7 @@ use deadlib_render_core::TextureBackend;
 // The renderer and its core contract form one public umbrella.
 use deadlib_image::RgbaImage;
 pub use deadlib_render_core::{
-    BackendType, BlendMode, CameraUploadCache, ClockDomainTrace, DRAW_STORAGE_NAMES,
+    BackendType, BlendMode, Capabilities, CameraUploadCache, ClockDomainTrace, DRAW_STORAGE_NAMES,
     DRAW_STORAGE_SLOTS, DenseSlotMap, DrawOp, DrawStats, DrawStorageStats, FastU64Map,
     INVALID_TEXTURE_HANDLE, INVALID_TMESH_CACHE_KEY, MeshRun, MeshSampler, MeshVertex,
     PresentModePolicy, PresentModeTrace, PresentStats, ProjectionMatrix, RENDER_TARGET_TEXTURE_BIT,
@@ -171,10 +171,7 @@ impl Backend {
             BackendImpl::Metal(state) => state.capture_frame(),
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendImpl::Vulkan(state) => state.capture_frame(),
-            BackendImpl::Software(_) => Err(std::io::Error::other(
-                "Screenshot capture is not implemented for Software renderer yet",
-            )
-            .into()),
+            BackendImpl::Software(state) => software::capture_frame(state),
         }
     }
 
@@ -247,6 +244,106 @@ impl Backend {
         }
     }
 
+    /// Make a theme shader drawable (`DrawOp::Shader` runs naming its id).
+    /// Backends without `custom_shaders` accept and ignore it, so a theme can
+    /// register unconditionally and fall back on the capability alone.
+    ///
+    /// # Errors
+    /// The shader did not translate or compile on this backend; the message
+    /// names the stage and the compiler's complaint.
+    pub fn register_shader(
+        &mut self,
+        source: &deadlib_render_core::shader::ShaderSource,
+    ) -> Result<(), Box<dyn Error>> {
+        match &mut self.0 {
+            BackendImpl::OpenGL(state) => state.register_shader(source)?,
+            BackendImpl::Software(state) => software::register_shader(state, source),
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// What the active backend supports beyond the shared baseline.
+    ///
+    /// OpenGL and the software renderer sample engine-built mip chains and
+    /// draw theme shaders; the other backends store level 0 only.
+    #[must_use]
+    pub fn capabilities(&self) -> Capabilities {
+        const SINGLE_LEVEL: Capabilities = Capabilities::BASELINE;
+        match &self.0 {
+            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+            BackendImpl::Vulkan(_) => SINGLE_LEVEL,
+            #[cfg(target_os = "macos")]
+            BackendImpl::Metal(_) => SINGLE_LEVEL,
+            BackendImpl::OpenGL(state) => state.capabilities(),
+            BackendImpl::Software(_) => software::capabilities(),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectX(_) => SINGLE_LEVEL,
+        }
+    }
+
+    /// A texture that samples `mips` (levels 1.. as
+    /// [`deadlib_render_core::mipmap::build_mip_chain_rgba8`] builds them)
+    /// when minified, with `lod_bias` added to its level of detail where
+    /// [`Capabilities::mip_lod_bias`] holds. Backends without
+    /// [`Capabilities::mip_chain_upload`] get `image` alone and `sampler`
+    /// unchanged, exactly as [`Self::create_texture`].
+    pub fn create_texture_with_mips(
+        &mut self,
+        image: &RgbaImage,
+        mips: &[RgbaImage],
+        sampler: SamplerDesc,
+        lod_bias: f32,
+    ) -> Result<Texture, Box<dyn Error>> {
+        match &mut self.0 {
+            BackendImpl::OpenGL(state) => state
+                .create_texture_with_mips(image, mips, sampler, lod_bias)
+                .map(Texture::OpenGL),
+            BackendImpl::Software(_) => {
+                software::create_texture_with_mips(image, mips, sampler, lod_bias)
+                    .map(Texture::Software)
+            }
+            _ => self.create_texture(image, sampler),
+        }
+    }
+
+    /// Replaces a texture's base level and its mip chain (same level count).
+    /// A texture without a chain takes `image` alone.
+    pub fn update_texture_with_mips(
+        &mut self,
+        texture: &mut Texture,
+        image: &RgbaImage,
+        mips: &[RgbaImage],
+    ) -> Result<(), Box<dyn Error>> {
+        if Self::texture_mip_levels(texture) <= 1 {
+            return self.update_texture(texture, image);
+        }
+        match (&mut self.0, texture) {
+            (BackendImpl::OpenGL(state), Texture::OpenGL(texture)) => {
+                state.update_texture_with_mips(texture, image, mips)
+            }
+            (BackendImpl::Software(_), Texture::Software(texture)) => {
+                software::update_texture_with_mips(texture, image, mips)
+            }
+            _ => Err(std::io::Error::other("texture/backend mismatch").into()),
+        }
+    }
+
+    /// Levels in `texture`, base included: 1 unless it was created with an
+    /// engine mip chain.
+    #[must_use]
+    pub fn texture_mip_levels(texture: &Texture) -> u32 {
+        match texture {
+            Texture::OpenGL(texture) => texture.mip_levels(),
+            Texture::Software(texture) => software::texture_mip_levels(texture),
+            #[allow(unreachable_patterns)]
+            _ => 1,
+        }
+    }
+
+    /// Replaces a texture's base level. Textures with an engine mip chain
+    /// rebuild it from `image`, so they never sample stale levels.
     pub fn update_texture(
         &mut self,
         texture: &mut Texture,
@@ -447,6 +544,33 @@ impl TextureBackend for Backend {
         Backend::update_yuv420_texture(self, texture, image)
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Backend::capabilities(self)
+    }
+
+    fn create_texture_with_mips(
+        &mut self,
+        image: &RgbaImage,
+        mips: &[RgbaImage],
+        sampler: SamplerDesc,
+        lod_bias: f32,
+    ) -> Result<Texture, Box<dyn Error>> {
+        Backend::create_texture_with_mips(self, image, mips, sampler, lod_bias)
+    }
+
+    fn update_texture_with_mips(
+        &mut self,
+        texture: &mut Texture,
+        image: &RgbaImage,
+        mips: &[RgbaImage],
+    ) -> Result<(), Box<dyn Error>> {
+        Backend::update_texture_with_mips(self, texture, image, mips)
+    }
+
+    fn texture_mip_levels(&self, texture: &Texture) -> u32 {
+        Backend::texture_mip_levels(texture)
+    }
+
     fn texture_is_yuv420(&self, texture: &Texture) -> bool {
         Backend::texture_is_yuv420(texture)
     }
@@ -454,6 +578,19 @@ impl TextureBackend for Backend {
     fn retire_texture(&mut self, texture: Texture) {
         Backend::retire_texture(self, texture);
     }
+}
+
+/// A software renderer with no window, for offscreen exports and tools.
+/// Draw frames as usual and read each back with [`Backend::capture_frame`].
+#[must_use]
+pub fn create_headless_software_backend(
+    width: u32,
+    height: u32,
+    projection: ProjectionMatrix,
+) -> Backend {
+    Backend(BackendImpl::Software(Box::new(software::init_headless(
+        width, height, projection,
+    ))))
 }
 
 /// Creates a graphics backend with the caller's default projection.

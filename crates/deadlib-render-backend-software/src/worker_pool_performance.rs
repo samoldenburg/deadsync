@@ -36,6 +36,7 @@ fn textures() -> Textures {
             wrap: SamplerWrap::Clamp,
             mipmaps: false,
         },
+        mip_chain: None,
         opaque: false,
         yuv420: false,
         half_pixels: Vec::new(),
@@ -64,6 +65,8 @@ fn fixture(kind: Workload) -> RenderFrame {
         mesh_vertices: Vec::new(),
         tmesh_instances: Vec::new(),
         tmesh_geometries: Vec::new(),
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: Vec::new(),
     };
     match kind {

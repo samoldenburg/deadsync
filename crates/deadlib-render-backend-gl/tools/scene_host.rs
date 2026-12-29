@@ -302,6 +302,8 @@ impl Host {
             textured_vertices: &[],
             textured_instances: &[],
             targets: &[],
+            shader_vertices: &[],
+            shader_params: &[],
             ops: &[],
             updates: &updates,
         };
@@ -410,6 +412,8 @@ impl Host {
             textured_vertices: &[],
             textured_instances: &[],
             targets: &bad_pass,
+            shader_vertices: &[],
+            shader_params: &[],
             ops: &[],
             updates: &[],
         };
@@ -661,6 +665,8 @@ impl Host {
             textured_vertices: &self.vertex_stream,
             textured_instances,
             targets: &passes[..self.passes.len()],
+            shader_vertices: &[],
+            shader_params: &[],
             ops: &self.ops[main.op_start..main.op_end],
             updates: if update { &updates } else { &[] },
         };

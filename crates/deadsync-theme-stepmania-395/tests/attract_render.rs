@@ -355,6 +355,7 @@ fn records() -> AttractRecords {
                     rank: rank as u32 + 1,
                     name: name.into(),
                     machine_tag: None,
+                    server_grade: None,
                     score: 9876.0 - rank as f64 * 120.0,
                     date: String::new(),
                     is_rival: false,

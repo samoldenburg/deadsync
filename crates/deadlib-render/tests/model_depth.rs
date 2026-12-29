@@ -51,6 +51,8 @@ fn model_frame() -> RenderFrame {
             TexturedMeshInstanceRaw::new(Mat4::IDENTITY, tint, [1.0; 2], [0.0; 2], [0.0; 2], false)
         })
         .to_vec(),
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: (0..3)
             .map(|i| {
                 DrawOp::TexturedMesh(TexturedMeshRun {
@@ -187,6 +189,8 @@ fn model_depth_isolation() {
             mesh_vertices: vec![],
             tmesh_instances: std::mem::take(&mut frame.tmesh_instances),
             tmesh_geometries: std::mem::take(&mut frame.tmesh_geometries),
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: std::mem::take(&mut frame.ops),
         });
         // Use a sprite to sample the entire target, including its UV orientation.
@@ -335,6 +339,8 @@ fn assert_depth_capture(
         mesh_vertices: vec![],
         tmesh_instances: vec![],
         tmesh_geometries: vec![],
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![DrawOp::Sprite(SpriteRun {
             instance_start: 0,
             instance_count: 1,
@@ -379,6 +385,8 @@ fn assert_depth_capture(
             .to_vec(),
             tmesh_instances: model.tmesh_instances,
             tmesh_geometries: model.tmesh_geometries,
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: [
                 DrawOp::Sprite(SpriteRun {
                     instance_start: 0,
@@ -522,6 +530,8 @@ fn assert_depth_capture(
             cameras: vec![],
             tmesh_geometries: target.tmesh_geometries.clone(),
             tmesh_instances: target.tmesh_instances.clone(),
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: target.ops.clone(),
             clear_color: [0.0, 0.0, 0.0, 1.0],
         };
@@ -615,6 +625,8 @@ fn assert_float_capture(
         .to_vec(),
         tmesh_instances: vec![],
         tmesh_geometries: vec![],
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![
             DrawOp::Mesh(MeshRun {
                 vertex_start: 0,
@@ -877,6 +889,8 @@ fn assert_padded_capture(
             mesh_vertices: vertices,
             tmesh_instances: vec![],
             tmesh_geometries: vec![],
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: vec![DrawOp::Mesh(MeshRun {
                 vertex_start: 0,
                 vertex_count: 18,
@@ -900,6 +914,8 @@ fn assert_padded_capture(
         mesh_vertices: vec![],
         tmesh_instances: vec![],
         tmesh_geometries: vec![],
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![DrawOp::Sprite(SpriteRun {
             instance_start: 0,
             instance_count: 1,

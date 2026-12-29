@@ -178,6 +178,7 @@ fn achievement_pages_and_page_order_match_the_published_contract() {
         is_rival: false,
         is_self: true,
         is_fail: false,
+        server_grade: None,
     }];
     let pages =
         event_progress_overlay_pages(&EventProgress::default(), Some(&submit), &leaderboard);

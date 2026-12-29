@@ -41,6 +41,8 @@ fn gpu_resize_preserves_caller_projection() {
         .to_vec(),
         tmesh_instances: Vec::new(),
         tmesh_geometries: Vec::new(),
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![DrawOp::Mesh(MeshRun {
             vertex_start: 0,
             vertex_count: 6,

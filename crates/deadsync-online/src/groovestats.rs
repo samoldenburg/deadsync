@@ -558,6 +558,7 @@ pub fn leaderboard_entries_from_api(entries: Vec<LeaderboardApiEntry>) -> Vec<Le
             is_rival: entry.is_rival,
             is_self: entry.is_self,
             is_fail: entry.is_fail,
+            server_grade: None,
         });
     }
     out
@@ -3292,6 +3293,7 @@ fn submit_event_progress_from_borrowed_api(
             is_rival: entry.is_rival,
             is_self: entry.is_self,
             is_fail: entry.is_fail,
+            server_grade: None,
         })
         .collect();
     submit_event_progress_with_leaderboard(event, leaderboard)

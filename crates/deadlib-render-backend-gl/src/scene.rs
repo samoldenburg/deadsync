@@ -1,6 +1,7 @@
 //! Ordered sprite, triangle, textured model and offscreen composition renderer.
 //! The compact atlas renderer remains a separate specialized path.
 mod compat;
+mod shaders;
 mod targets;
 mod textures;
 #[cfg(windows)]
@@ -21,7 +22,11 @@ use std::{
     rc::Rc,
     time::Instant,
 };
+pub use shaders::{
+    CAMERA_BINDING, PARAMS_BINDING, ProgramId, ProgramSource, ShaderParams, ShaderRun, ShaderVertex,
+};
 use textures::{BoundTexture, Kind, TextureArena};
+pub use textures::MipLevel;
 pub type Matrix = [f32; 16];
 pub const IDENTITY: Matrix = [
     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
@@ -253,6 +258,8 @@ pub enum DrawOp {
     Sprite(SpriteRun),
     Mesh(MeshRun),
     Textured(TexturedRun),
+    /// Only where [`SceneRenderer::supports_shaders`] holds.
+    Shader(ShaderRun),
 }
 /// All operations are in final painter order. Texture updates are applied
 /// before any of the draws, only after a frame slot retires. All inputs are
@@ -268,6 +275,8 @@ pub struct SceneFrame<'a> {
     pub mesh: &'a [MeshVertex],
     pub textured_vertices: &'a [TexturedVertex],
     pub textured_instances: &'a [TexturedInstance],
+    pub shader_vertices: &'a [ShaderVertex],
+    pub shader_params: &'a [ShaderParams],
     pub targets: &'a [OffscreenPass<'a>],
     pub ops: &'a [DrawOp],
     pub updates: &'a [TextureUpdate<'a>],
@@ -540,6 +549,7 @@ pub struct SceneRenderer {
     indices: u32,
     slots: [Slot; 3],
     textures: TextureArena,
+    shaders: Option<shaders::Shaders>,
     targets: Vec<targets::Target>,
     target_limit: u32,
     depth_enabled: bool,
@@ -642,7 +652,15 @@ fn textured_instance_attrs(g: &Gl, base: u32, enable: bool) {
         }
     }
 }
-fn apply_sampler(g: &Gl, previous: &mut Sampler, wanted: Sampler) {
+/// Mip-chain textures minify trilinearly; nearest sampling reads the base level.
+const fn min_filter(filter: Filter, mipped: bool) -> i32 {
+    match (filter, mipped) {
+        (Filter::Nearest, _) => gl::NEAREST,
+        (Filter::Linear, false) => gl::LINEAR,
+        (Filter::Linear, true) => gl::LINEAR_MIPMAP_LINEAR,
+    }
+}
+fn apply_sampler(g: &Gl, previous: &mut Sampler, wanted: Sampler, mipped: bool) {
     unsafe {
         if previous.filter != wanted.filter {
             let f = if wanted.filter == Filter::Nearest {
@@ -650,7 +668,11 @@ fn apply_sampler(g: &Gl, previous: &mut Sampler, wanted: Sampler) {
             } else {
                 gl::LINEAR
             };
-            (g.texture_parameter)(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, f);
+            (g.texture_parameter)(
+                gl::TEXTURE_2D,
+                gl::TEXTURE_MIN_FILTER,
+                min_filter(wanted.filter, mipped),
+            );
             (g.texture_parameter)(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, f);
         }
         if previous.wrap != wanted.wrap {
@@ -894,6 +916,7 @@ impl SceneRenderer {
             indices: 0,
             slots: [Slot::EMPTY; 3],
             textures,
+            shaders: None,
             targets: Vec::with_capacity(cfg.max_targets),
             target_limit,
             depth_enabled: false,
@@ -999,6 +1022,7 @@ impl SceneRenderer {
             }
             gl_check(g, "scene slot init")?;
         }
+        s.shaders = shaders::Shaders::new(&s.gl)?;
         Ok(s)
     }
     #[cfg(windows)]
@@ -1101,6 +1125,58 @@ impl SceneRenderer {
             return Err(Error::Poisoned);
         }
         self.textures.create(&self.gl, data, sampler, dynamic)
+    }
+    /// A dynamic texture sampling `mips` (levels 1..) when minified. Updating
+    /// its base level alone leaves the chain stale; use
+    /// [`Self::update_texture_mips`].
+    pub fn create_texture_with_mips(
+        &mut self,
+        data: TextureData<'_>,
+        mips: &[MipLevel<'_>],
+        sampler: Sampler,
+        lod_bias: f32,
+    ) -> Result<TextureId> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let id = self.textures.create(&self.gl, data, sampler, true)?;
+        if let Err(e) = self.textures.add_mips(&self.gl, id, mips, lod_bias) {
+            self.textures.remove(&self.gl, id)?;
+            return Err(e);
+        }
+        Ok(id)
+    }
+    /// Replace the chain below the base level; same level sizes as created.
+    pub fn update_texture_mips(&mut self, id: TextureId, mips: &[MipLevel<'_>]) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        self.textures.update_mips(&self.gl, id, mips)
+    }
+    pub const fn max_texture_size(&self) -> u32 {
+        self.textures.max_extent()
+    }
+    /// Per-texture LOD bias exists on desktop GL only.
+    pub fn supports_lod_bias(&self) -> bool {
+        self.gl.profile != gl::Profile::Es
+    }
+    pub const fn supports_shaders(&self) -> bool {
+        self.shaders.is_some()
+    }
+    /// GLSL ES 3.00 rather than desktop 3.30 for theme programs.
+    pub fn wants_es_shaders(&self) -> bool {
+        self.gl.profile == gl::Profile::Es
+    }
+    /// Link a theme program, replacing `old` in place when given.
+    pub fn register_program(
+        &mut self,
+        source: ProgramSource<'_>,
+        old: Option<ProgramId>,
+    ) -> Result<ProgramId> {
+        self.shaders
+            .as_mut()
+            .ok_or(Error::Unavailable("theme shaders"))?
+            .register(&self.gl, source, old)
     }
     pub fn delete_texture(&mut self, id: TextureId) -> Result<()> {
         self.textures.remove(&self.gl, id)
@@ -1236,6 +1312,19 @@ impl SceneRenderer {
                     if r.count != 0 {
                         self.validate_ref(r.texture, current_target)?;
                         self.validate_ref(r.additive, current_target)?;
+                    }
+                }
+                DrawOp::Shader(r) => {
+                    if !self.shaders.as_ref().is_some_and(|s| s.contains(r.program)) {
+                        return Err(Error::Invalid("theme program"));
+                    }
+                    if !valid_range(r.first, r.count, frame.shader_vertices.len())
+                        || r.params as usize >= frame.shader_params.len()
+                    {
+                        return Err(Error::Invalid("theme shader range"));
+                    }
+                    for reference in r.textures {
+                        self.validate_ref(reference, current_target)?;
                     }
                 }
             }
@@ -1403,6 +1492,9 @@ impl SceneRenderer {
             self.poisoned = true;
             return Err(e);
         }
+        if let Some(shaders) = &mut self.shaders {
+            shaders.upload(g, frame.shader_vertices, frame.shader_params);
+        }
         let upload_ns = nanos(start.elapsed());
         let start = Instant::now();
         if self.cfg.gpu_timing {
@@ -1419,6 +1511,7 @@ impl SceneRenderer {
             g,
             slot,
             textures: &mut self.textures,
+            shaders: self.shaders.as_ref(),
             targets: &mut self.targets,
             retained: &self.retained,
             sprite_program: self.sprite_program,
@@ -1517,6 +1610,7 @@ struct Recorder<'a> {
     g: &'a Gl,
     slot: &'a mut Slot,
     textures: &'a mut TextureArena,
+    shaders: Option<&'a shaders::Shaders>,
     targets: &'a mut [targets::Target],
     retained: &'a [Retained],
     sprite_program: u32,
@@ -1795,6 +1889,26 @@ impl Recorder<'_> {
                     }
                     self.vertices += u64::from(count / 3) * u64::from(r.count);
                 }
+                DrawOp::Shader(r) if r.count != 0 => {
+                    let Some(shaders) = self.shaders else {
+                        continue;
+                    };
+                    apply_depth(g, Depth::Off, &mut last_depth, self.depth_enabled);
+                    let mut camera = *matrices.get(r.camera as usize).unwrap_or(projection);
+                    if flip {
+                        for row in [1, 5, 9, 13] {
+                            camera[row] = -camera[row];
+                        }
+                    }
+                    if shaders.draw(g, r, &camera, self.textures, self.targets, self.serial) {
+                        self.vertices += u64::from(r.count);
+                    }
+                    // Program, VAO, blend and texture units are now the theme's.
+                    last_prog = Some(3);
+                    last_blend = None;
+                    last_primary = None;
+                    last_additive = None;
+                }
                 _ => {}
             }
         }
@@ -1856,6 +1970,9 @@ impl Drop for SceneRenderer {
             if self.mesh_program != 0 {
                 (g.delete_program)(self.mesh_program);
             }
+        }
+        if let Some(shaders) = &mut self.shaders {
+            shaders.destroy(g);
         }
         targets::destroy(g, &mut self.targets);
         self.textures.destroy(g);

@@ -15419,6 +15419,7 @@ mod tests {
                         is_rival: false,
                         is_self: false,
                         is_fail: false,
+                        server_grade: None,
                     }],
                     is_ex: false,
                     disabled: false,

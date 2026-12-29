@@ -13,6 +13,13 @@ const SCREEN: i32 = 8;
 const MINIMIZED: i32 = 9;
 const OUTPUTS: i32 = 10;
 const FULLSCREEN: i32 = 11;
+#[cfg(not(target_os = "macos"))]
+const MOUSE_MOVE: i32 = 12;
+#[cfg(not(target_os = "macos"))]
+const MOUSE_BUTTON: i32 = 13;
+// In 1/120 notch.
+#[cfg(not(target_os = "macos"))]
+const MOUSE_WHEEL: i32 = 14;
 
 const RESIZE: i32 = 0;
 const MOVE: i32 = 1;
@@ -245,6 +252,14 @@ unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, te
             WindowEvent::Focused(a != 0)
         }
         OCCLUDED => WindowEvent::Occluded(a != 0),
+        #[cfg(not(target_os = "macos"))]
+        MOUSE_MOVE => {
+            WindowEvent::Mouse(MouseEvent::Moved(PhysicalPosition::new(a as i32, b as i32)))
+        }
+        #[cfg(not(target_os = "macos"))]
+        MOUSE_BUTTON => WindowEvent::Mouse(MouseEvent::Button { pressed: a != 0 }),
+        #[cfg(not(target_os = "macos"))]
+        MOUSE_WHEEL => WindowEvent::Mouse(MouseEvent::Wheel(a as f32 / 120.0)),
         REDRAW => {
             w.redraw.store(true, Release);
             return;

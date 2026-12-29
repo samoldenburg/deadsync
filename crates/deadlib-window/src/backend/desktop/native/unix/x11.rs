@@ -559,6 +559,10 @@ unsafe extern "C" fn create(
         attrs.colormap = map;
         // Key edges, exposure, visibility, structure, focus and properties.
         attrs.event_mask = 3 | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 21) | (1 << 22);
+        if crate::event::mouse_events() {
+            // Button edges and pointer motion.
+            attrs.event_mask |= (1 << 2) | (1 << 3) | (1 << 6);
+        }
         let mask = (1 << 13) | (1 << 3) | (1 << 1) | (1 << 11);
         let id = (x.XCreateWindow)(
             d, s.root, o.x, o.y, o.width, o.height, 0, depth, 1, visual, mask, &mut attrs,
@@ -862,6 +866,18 @@ unsafe fn process(s: &Server, e: &mut Event) {
                 dw_event(state, FOCUS, w.focused.into(), 0, null());
             }
             2 | 3 => key(s, w, &e.key, kind == 2),
+            // Button and motion events begin with a key event's fields; a
+            // button's number is where the key code is. 4 and 5 are the wheel.
+            4 | 5 => match e.key.code {
+                1 => dw_event(state, MOUSE_BUTTON, (kind == 4).into(), 0, null()),
+                4 if kind == 4 => dw_event(state, MOUSE_WHEEL, 120, 0, null()),
+                5 if kind == 4 => dw_event(state, MOUSE_WHEEL, -120, 0, null()),
+                _ => {}
+            },
+            6 => {
+                let [px, py, ..] = e.key.coords;
+                dw_event(state, MOUSE_MOVE, px.into(), py.into(), null());
+            }
             15 => dw_event(
                 state,
                 OCCLUDED,

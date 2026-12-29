@@ -1,11 +1,13 @@
 use crate::{
     AssetError, FontStore, TextureBindingContext, TextureDecodeJob, TextureStore, black_texture_image,
     decode::{TextureDecodeResult, decode_texture_jobs_with},
-    decode_texture, fallback_texture_image, generated_texture, register_texture_dims,
+    decode_texture, fallback_texture_image, generated_texture,
+    mipmap::{MipPolicy, MipPolicyFn, build_mip_chain, no_mipmaps},
+    register_texture_dims,
     upload::{TextureUploadBudget, TextureUploadImage},
     white_texture_image,
 };
-use deadlib_present::font::{Font, FontMap};
+use deadlib_present::font::{Font, FontMap, Glyph};
 use deadlib_render_core::{SamplerDesc, TextureBackend, TextureHandle, TextureHandleMap, Yuv420Image};
 use deadlib_image::RgbaImage;
 use deadlib_log::{debug, warn};
@@ -44,6 +46,7 @@ impl dyn AssetView + '_ {
 pub struct AssetManager<T = ()> {
     texture_store: TextureStore<T>,
     font_store: FontStore,
+    mip_policy: MipPolicyFn,
 }
 
 impl<T> AssetManager<T> {
@@ -52,7 +55,32 @@ impl<T> AssetManager<T> {
         Self {
             texture_store: TextureStore::new(),
             font_store: FontStore::new(),
+            mip_policy: no_mipmaps,
         }
+    }
+
+    /// Decides which textures this manager gives an engine-built mip chain
+    /// (see [`crate::mipmap`]). Applies to textures created or updated from
+    /// now on; the default, [`no_mipmaps`], changes nothing.
+    pub fn set_mip_policy(&mut self, policy: MipPolicyFn) {
+        self.mip_policy = policy;
+    }
+
+    /// The mip policy for texture `key`.
+    #[must_use]
+    pub fn mip_policy(&self, key: &str) -> MipPolicy {
+        (self.mip_policy)(key)
+    }
+
+    /// Creates a texture for `key` as its mip policy says, without storing it.
+    pub fn create_texture(
+        &self,
+        backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
+        key: &str,
+        rgba: &RgbaImage,
+        sampler: SamplerDesc,
+    ) -> Result<T, AssetError> {
+        create_rgba_texture(backend, self.mip_policy(key), rgba, sampler)
     }
 
     /// Borrows this store's texture identities and dimensions for presentation.
@@ -66,6 +94,14 @@ impl<T> AssetManager<T> {
 
     pub fn register_fonts(&mut self, fonts: impl IntoIterator<Item = (&'static str, Font)>) {
         self.font_store.register_fonts(fonts);
+    }
+
+    /// See [`FontStore::add_glyphs`].
+    pub fn add_font_glyphs<'a>(
+        &mut self,
+        glyphs: impl IntoIterator<Item = (&'a str, char, Glyph)>,
+    ) -> usize {
+        self.font_store.add_glyphs(glyphs)
     }
 
     #[must_use]
@@ -169,12 +205,13 @@ impl<T> AssetManager<T> {
         key: &str,
         rgba: &RgbaImage,
     ) -> Result<(), AssetError> {
+        let policy = self.mip_policy(key);
         if let Some(texture) =
             self.texture_store
                 .uploaded_texture_mut(key, rgba.width(), rgba.height())
             && !backend.texture_is_yuv420(texture)
+            && update_rgba_texture(backend, policy, texture, rgba)?
         {
-            backend.update_texture(texture, rgba)?;
             let handle = self.texture_store.texture_handle(key);
             self.texture_store.clear_source_dims(handle);
             register_texture_dims(key, rgba.width(), rgba.height());
@@ -191,7 +228,7 @@ impl<T> AssetManager<T> {
         rgba: &RgbaImage,
         sampler: SamplerDesc,
     ) -> Result<(), AssetError> {
-        let texture = backend.create_texture(rgba, sampler)?;
+        let texture = self.create_texture(backend, key, rgba, sampler)?;
         self.set_texture_for_key(
             backend,
             key.to_string(),
@@ -234,29 +271,39 @@ impl<T> AssetManager<T> {
             self.texture_store
                 .pop_next_upload(budget, drained_uploads, drained_bytes)
         {
-            drained_uploads = drained_uploads.saturating_add(1);
-            drained_bytes = drained_bytes.saturating_add(upload.bytes);
             let image = upload.image();
+            let policy = match image {
+                TextureUploadImage::Rgba(_) => {
+                    self.mip_policy(self.texture_store.texture_key(handle))
+                }
+                // Video planes are never mipmapped.
+                TextureUploadImage::Yuv420(_) => MipPolicy::OFF,
+            };
+            drained_uploads = drained_uploads.saturating_add(1);
+            // A chain adds up to a third of the base level's bytes.
+            let chain_bytes = if policy.is_off() { 0 } else { upload.bytes / 3 };
+            drained_bytes = drained_bytes.saturating_add(upload.bytes + chain_bytes);
             if let Some(texture) =
                 self.texture_store
                     .apply_upload_update(handle, image.width(), image.height())
                 && backend.texture_is_yuv420(texture)
                     == matches!(image, TextureUploadImage::Yuv420(_))
             {
-                match update_upload_texture(backend, texture, image) {
-                    Ok(()) => {
+                match update_upload_texture(backend, policy, texture, image) {
+                    Ok(true) => {
                         if let Some(source_size) = upload.source_size {
                             self.texture_store.set_source_dims(handle, source_size);
                         }
                         continue;
                     },
+                    Ok(false) => {}
                     Err(error) => warn!(
                         "Failed to update queued GPU texture for key '{}': {error}",
                         self.texture_store.texture_key(handle)
                     ),
                 }
             }
-            match create_upload_texture(backend, image, upload.sampler) {
+            match create_upload_texture(backend, policy, image, upload.sampler) {
                 Ok(texture) => {
                     if let Some(old) = self.texture_store.set_texture_for_handle(
                         handle,
@@ -297,8 +344,9 @@ impl<T> AssetManager<T> {
     ) -> Result<(), AssetError> {
         self.texture_store
             .reserve_initial_textures(jobs.len().saturating_add(2));
+        let mip_policy = self.mip_policy;
         let mut load = |key: String, image: &RgbaImage, source_size: [u32; 2], sampler: SamplerDesc| {
-            let texture = backend.create_texture(image, sampler)?;
+            let texture = create_rgba_texture(backend, mip_policy(&key), image, sampler)?;
             register_texture_dims(&key, source_size[0], source_size[1]);
             debug!("Loaded texture: {key}");
             let (handle, old) = self.texture_store.set_texture_for_key(key, texture, image.width(), image.height());
@@ -361,7 +409,8 @@ impl<T> AssetManager<T> {
         };
         let source_size = generated.source_size;
         let image = generated.image;
-        let texture = backend.create_texture(&image, sampler.unwrap_or(generated.sampler))?;
+        let texture =
+            self.create_texture(backend, key, &image, sampler.unwrap_or(generated.sampler))?;
         // Preserve original sizing independently of the prepared upload.
         let handle = self.set_texture_for_key(
             backend,
@@ -375,13 +424,67 @@ impl<T> AssetManager<T> {
     }
 }
 
+/// `image` as a texture under `policy`: with an engine-built chain where the
+/// backend uploads one, with the `mipmaps` sampler bit where it builds its
+/// own (Metal), and otherwise exactly as `Backend::create_texture`.
+fn create_rgba_texture<T>(
+    backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
+    policy: MipPolicy,
+    image: &RgbaImage,
+    sampler: SamplerDesc,
+) -> Result<T, AssetError> {
+    let levels = policy.level_count(image.width(), image.height());
+    if levels > 1 {
+        let capabilities = backend.capabilities();
+        if capabilities.mip_chain_upload {
+            let mips = build_mip_chain(image, levels);
+            return Ok(backend.create_texture_with_mips(image, &mips, sampler, policy.lod_bias)?);
+        }
+        if capabilities.generates_mipmaps {
+            let sampler = SamplerDesc {
+                mipmaps: true,
+                ..sampler
+            };
+            return Ok(backend.create_texture(image, sampler)?);
+        }
+    }
+    Ok(backend.create_texture(image, sampler)?)
+}
+
+/// Updates `texture` in place when its level count still matches `policy`
+/// (rebuilding the chain from `image`); false when it must be recreated.
+fn update_rgba_texture<T>(
+    backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
+    policy: MipPolicy,
+    texture: &mut T,
+    image: &RgbaImage,
+) -> Result<bool, AssetError> {
+    let current = backend.texture_mip_levels(texture);
+    let wanted = if backend.capabilities().mip_chain_upload {
+        u32::from(policy.level_count(image.width(), image.height()))
+    } else {
+        1
+    };
+    if current != wanted {
+        return Ok(false);
+    }
+    if wanted > 1 {
+        let mips = build_mip_chain(image, policy.level_count(image.width(), image.height()));
+        backend.update_texture_with_mips(texture, image, &mips)?;
+    } else {
+        backend.update_texture(texture, image)?;
+    }
+    Ok(true)
+}
+
 fn create_upload_texture<T>(
     backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
+    policy: MipPolicy,
     image: TextureUploadImage<'_>,
     sampler: SamplerDesc,
 ) -> Result<T, AssetError> {
     match image {
-        TextureUploadImage::Rgba(image) => Ok(backend.create_texture(image, sampler)?),
+        TextureUploadImage::Rgba(image) => create_rgba_texture(backend, policy, image, sampler),
         TextureUploadImage::Yuv420(image) => {
             Ok(backend.create_yuv420_texture(image.as_upload(), sampler)?)
         }
@@ -390,13 +493,15 @@ fn create_upload_texture<T>(
 
 fn update_upload_texture<T>(
     backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
+    policy: MipPolicy,
     texture: &mut T,
     image: TextureUploadImage<'_>,
-) -> Result<(), AssetError> {
+) -> Result<bool, AssetError> {
     match image {
-        TextureUploadImage::Rgba(image) => Ok(backend.update_texture(texture, image)?),
+        TextureUploadImage::Rgba(image) => update_rgba_texture(backend, policy, texture, image),
         TextureUploadImage::Yuv420(image) => {
-            Ok(backend.update_yuv420_texture(texture, image.as_upload())?)
+            backend.update_yuv420_texture(texture, image.as_upload())?;
+            Ok(true)
         }
     }
 }

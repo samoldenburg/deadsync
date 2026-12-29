@@ -6106,6 +6106,7 @@ fn song_lua_proxy_actor_has_z(actor: &Actor) -> bool {
         Actor::Sprite { z, .. }
         | Actor::Text { z, .. }
         | Actor::Mesh { z, .. }
+        | Actor::Shaded { z, .. }
         | Actor::ReusableMesh { z, .. }
         | Actor::TexturedMesh { z, .. }
         | Actor::ReusableTexturedMesh { z, .. } => *z != 0,
@@ -6130,6 +6131,7 @@ fn song_lua_proxy_actor_z(actor: &Actor) -> i16 {
         Actor::Sprite { z, .. }
         | Actor::Text { z, .. }
         | Actor::Mesh { z, .. }
+        | Actor::Shaded { z, .. }
         | Actor::ReusableMesh { z, .. }
         | Actor::TexturedMesh { z, .. }
         | Actor::ReusableTexturedMesh { z, .. }
@@ -6239,6 +6241,7 @@ fn song_lua_proxy_zero_local_z(actor: &mut Actor) {
         Actor::Sprite { z, .. }
         | Actor::Text { z, .. }
         | Actor::Mesh { z, .. }
+        | Actor::Shaded { z, .. }
         | Actor::ReusableMesh { z, .. }
         | Actor::TexturedMesh { z, .. }
         | Actor::ReusableTexturedMesh { z, .. }
@@ -7838,6 +7841,11 @@ fn song_lua_style_capture_actor_in_place(
         } => {
             *tint = song_lua_capture_tint(*tint, capture_tint);
             *actor_blend = blend.unwrap_or(*actor_blend);
+            *z = song_lua_add_z(*z, z_shift);
+        }
+        // Theme shaders keep their own blend.
+        Actor::Shaded { tint, z, .. } => {
+            *tint = song_lua_capture_tint(*tint, capture_tint);
             *z = song_lua_add_z(*z, z_shift);
         }
         Actor::TexturedMesh {

@@ -587,6 +587,8 @@ impl Scene {
                     );
                 }
                 match op {
+                    // No theme shaders here (capabilities say so).
+                    DrawOp::Shader(_) => {}
                     DrawOp::Sprite(run) => {
                         let Some(texture) = self.texture(run.texture_handle, lookup) else {
                             continue;

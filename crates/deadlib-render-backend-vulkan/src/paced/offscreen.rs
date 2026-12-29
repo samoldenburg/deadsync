@@ -405,7 +405,7 @@ impl Offscreen {
                         DrawOp::TexturedMesh(run) => {
                             matches(run.texture_handle) || matches(run.additive_texture)
                         }
-                        DrawOp::Mesh(_) => false,
+                        DrawOp::Mesh(_) | DrawOp::Shader(_) => false,
                     }
                 })
             {
@@ -490,6 +490,8 @@ fn target_retirement_waits_for_actual_gpu_completion() {
         mesh_vertices: Vec::new(),
         tmesh_instances: Vec::new(),
         tmesh_geometries: Vec::new(),
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: Vec::new(),
     };
     targets

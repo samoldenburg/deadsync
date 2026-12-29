@@ -2,6 +2,8 @@
 //! A renderer can retain the window and display after the event loop returns.
 use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
 use crate::event::{ApplicationHandler, ControlFlow, KeyEvent, WindowEvent};
+#[cfg(not(target_os = "macos"))]
+use crate::event::MouseEvent;
 use deadlib_platform::input::KeyCode;
 use std::{
     cell::{Cell, RefCell},

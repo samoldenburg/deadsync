@@ -277,6 +277,7 @@ pub(crate) mod tests {
             | Actor::ReusableMesh { .. }
             | Actor::TexturedMesh { .. }
             | Actor::ReusableTexturedMesh { .. }
+            | Actor::Shaded { .. }
             | Actor::CameraPush { .. }
             | Actor::CameraPop => false,
         })
@@ -338,6 +339,7 @@ pub(crate) mod tests {
             | Actor::ReusableMesh { .. }
             | Actor::TexturedMesh { .. }
             | Actor::ReusableTexturedMesh { .. }
+            | Actor::Shaded { .. }
             | Actor::RetainedFrame { .. }
             | Actor::CameraPush { .. }
             | Actor::CameraPop => None,
@@ -378,6 +380,7 @@ pub(crate) mod tests {
                 | Actor::ReusableMesh { .. }
                 | Actor::TexturedMesh { .. }
                 | Actor::ReusableTexturedMesh { .. }
+                | Actor::Shaded { .. }
                 | Actor::RetainedFrame { .. }
                 | Actor::CameraPush { .. }
                 | Actor::CameraPop => None,
@@ -1466,6 +1469,7 @@ end }
                         rank: 1,
                         name: "Rival".into(),
                         machine_tag: None,
+                        server_grade: None,
                         score: 9_750.0,
                         date: String::new(),
                         is_rival: true,
@@ -2087,6 +2091,62 @@ end
                     &mut compose_scratch,
                 );
                 assert_ne!(compare_render_frames(&expected, &reverse), Ok(()));
+            },
+        );
+    }
+
+    /// Simply Love frames use only the draw state every backend had before
+    /// the renderer gained optional features (mip chains, capabilities):
+    /// the three op kinds, binary texture masks, no render targets for an
+    /// ordinary chart. A new op kind fails to compile here; a new sprite mode
+    /// value or target fails the assertions. Per-texture state (mip levels)
+    /// is covered by `deadsync-theme-simply-love/tests/texture_mip_state.rs`.
+    #[test]
+    fn sprite_core_frame_uses_only_baseline_draw_state() {
+        let simfile = write_fixture("f0-sprite-core-baseline", generated_sprite_core_simfile());
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                let (mut state, assets, metrics) = sprite_core_fixture(&simfile);
+                let mut actors = Vec::with_capacity(512);
+                let mut text_cache = compose::TextLayoutCache::default();
+                let mut compose_scratch = compose::ComposeScratch::default();
+                let frame = compose_fixture_frame(
+                    &mut state,
+                    &assets,
+                    &metrics,
+                    &mut actors,
+                    &mut text_cache,
+                    &mut compose_scratch,
+                );
+                assert!(frame.render_targets.is_empty());
+                let (mut sprites, mut meshes, mut tmeshes) = (0, 0, 0);
+                for op in &frame.ops {
+                    match op {
+                        DrawOp::Sprite(_) => sprites += 1,
+                        DrawOp::Mesh(_) => meshes += 1,
+                        DrawOp::TexturedMesh(_) => tmeshes += 1,
+                        DrawOp::Shader(_) => panic!("Simply Love draws no theme shaders"),
+                    }
+                }
+                assert!(sprites > 0, "{sprites} sprite, {meshes} mesh, {tmeshes} textured mesh runs");
+                for sprite in &frame.sprite_instances {
+                    assert!(
+                        sprite.texture_mask == 0.0 || sprite.texture_mask == 1.0,
+                        "sprite mode {}",
+                        sprite.texture_mask
+                    );
+                }
+                for instance in &frame.tmesh_instances {
+                    assert!(
+                        instance.texture_mask == 0.0 || instance.texture_mask == 1.0,
+                        "textured mesh mode {}",
+                        instance.texture_mask
+                    );
+                }
             },
         );
     }
@@ -8071,6 +8131,7 @@ return Def.ActorFrame {
                                     DrawOp::Sprite(run) => (run.camera, run.texture_handle, run.blend),
                                     DrawOp::Mesh(run) => (run.camera, 0, run.blend),
                                     DrawOp::TexturedMesh(run) => (run.camera, run.texture_handle, run.blend),
+                                    DrawOp::Shader(_) => continue,
                                 };
                                 let camera = frame.cameras.get(camera_id as usize).copied()
                                     .unwrap_or_else(|| metrics.projection());
@@ -8079,6 +8140,7 @@ return Def.ActorFrame {
                                         camera.to_cols_array(), color, texture, blend));
                                 };
                                 match op {
+                                    DrawOp::Shader(_) => {}
                                     DrawOp::Sprite(run) => {
                                         for sprite in &frame.sprite_instances[run.instance_start as usize
                                             ..(run.instance_start + run.instance_count) as usize]

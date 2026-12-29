@@ -22,6 +22,9 @@ pub struct RenderFrame {
     pub mesh_vertices: Vec<MeshVertex>,
     pub tmesh_instances: Vec<TexturedMeshInstanceRaw>,
     pub tmesh_geometries: Vec<TexturedMeshGeometry>,
+    /// Vertices and per-draw parameters of theme-shaded runs.
+    pub shader_vertices: Vec<crate::shader::ShaderVertex>,
+    pub shader_params: Vec<crate::shader::ShaderParams>,
     pub ops: Vec<DrawOp>,
 }
 
@@ -53,6 +56,9 @@ pub struct RenderTargetFrame {
     pub mesh_vertices: Vec<MeshVertex>,
     pub tmesh_instances: Vec<TexturedMeshInstanceRaw>,
     pub tmesh_geometries: Vec<TexturedMeshGeometry>,
+    /// Vertices and per-draw parameters of theme-shaded runs.
+    pub shader_vertices: Vec<crate::shader::ShaderVertex>,
+    pub shader_params: Vec<crate::shader::ShaderParams>,
     pub ops: Vec<DrawOp>,
 }
 
@@ -103,6 +109,9 @@ pub enum DrawOp {
     Sprite(SpriteRun),
     Mesh(MeshRun),
     TexturedMesh(TexturedMeshRun),
+    /// A theme shader's triangles; only on backends whose capabilities say
+    /// `custom_shaders`.
+    Shader(crate::shader::ShaderRun),
 }
 
 impl TexturedMeshRun {
@@ -415,6 +424,8 @@ mod tests {
             mesh_vertices: Vec::new(),
             tmesh_instances: Vec::new(),
             tmesh_geometries: geometries,
+            shader_vertices: Vec::new(),
+            shader_params: Vec::new(),
             ops: Vec::new(),
         }
     }

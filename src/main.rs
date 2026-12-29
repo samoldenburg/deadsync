@@ -333,6 +333,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let audio = audio.with_music_gain_lookup(deadsync_audio_replaygain::get_or_queue_gain_linear);
 
+    // Experimental: `--theme <name>` runs another theme in place of the default app.
+    if let Some(theme) = app::requested_theme(&cli.remaining) {
+        return app::run_theme(theme, &dirs, audio, music_clock);
+    }
+
     app::run(dirs, audio, music_clock, live_case, |config| {
         theme_registry::mount(config.theme_flag)
     })

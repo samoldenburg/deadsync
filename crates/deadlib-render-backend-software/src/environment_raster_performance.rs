@@ -71,6 +71,7 @@ fn texture(filter: SamplerFilter) -> Texture {
         opaque: false,
         yuv420: false,
         half_pixels: Vec::new(),
+        mip_chain: None,
     }
 }
 
@@ -134,7 +135,7 @@ fn fixture(c: &Case) -> Fixture {
 fn draw<const OLD: bool>(
     c: &Case,
     f: &Fixture,
-    writer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    writer: &mut impl PixelWriter,
     depth: &mut DepthRows<'_>,
 ) -> u32 {
     let sampler = SamplerDesc {

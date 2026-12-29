@@ -92,6 +92,8 @@ fn main() {
         mesh_vertices: vec![],
         tmesh_instances: vec![],
         tmesh_geometries: vec![],
+        shader_vertices: Vec::new(),
+        shader_params: Vec::new(),
         ops: vec![DrawOp::Sprite(SpriteRun {
             instance_start: 0,
             instance_count: count as u32,

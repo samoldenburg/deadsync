@@ -99,6 +99,7 @@ members = [
     "crates/deadsync-theme-openitg",
     "crates/deadsync-theme-simply-love",
     "crates/deadsync-theme-stepmania-395",
+    "crates/deadsync-theme-proto",
     "crates/deadsync-updater",
     "crates/deadsync-version",
     "crates/deadlib-video",

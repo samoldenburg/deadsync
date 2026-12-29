@@ -52,6 +52,13 @@ impl Shape {
         if self.kind == Kind::Yuv { 3 } else { 1 }
     }
 }
+/// One RGBA level below a texture's base.
+#[derive(Clone, Copy, Debug)]
+pub struct MipLevel<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: &'a [u8],
+}
 #[derive(Clone, Copy, Default)]
 struct Images {
     names: [u32; 3],
@@ -68,6 +75,8 @@ pub(super) struct Asset {
     images: [Images; 3],
     levels: [f32; 4],
     coeffs: [f32; 4],
+    /// Levels below the base; zero without a chain.
+    mips: usize,
 }
 impl Asset {
     fn update_coefficients(&mut self, data: TextureData<'_>) {
@@ -89,7 +98,12 @@ impl Asset {
         self.sampler
     }
     pub(super) fn change_sampler(&mut self, g: &Gl, wanted: Sampler) {
-        super::apply_sampler(g, &mut self.images[self.current].sampler, wanted);
+        super::apply_sampler(
+            g,
+            &mut self.images[self.current].sampler,
+            wanted,
+            self.mips != 0,
+        );
         self.logical_sampler = wanted;
     }
     pub(super) fn mark_and_get(&mut self, serial: u64) -> BoundTexture {
@@ -233,6 +247,7 @@ impl TextureArena {
             images: [Images::default(); 3],
             levels: [0.; 4],
             coeffs: [0.; 4],
+            mips: 0,
         };
         asset.update_coefficients(data);
         unsafe {
@@ -288,6 +303,91 @@ impl TextureArena {
             generation: e.generation,
         })
     }
+    pub(super) const fn max_extent(&self) -> u32 {
+        self.max_extent
+    }
+    fn check_mips(asset: &Asset, mips: &[MipLevel<'_>]) -> Result<()> {
+        let valid = asset.count == 1
+            && asset.shape.kind == Kind::Rgba
+            && mips.len() < 32
+            && mips.iter().enumerate().all(|(i, m)| {
+                m.width == (asset.shape.width >> (i + 1)).max(1)
+                    && m.height == (asset.shape.height >> (i + 1)).max(1)
+                    && m.pixels.len() == m.width as usize * m.height as usize * 4
+            });
+        if valid { Ok(()) } else { Err(Error::Invalid("texture mip chain")) }
+    }
+    /// Give a freshly created single RGBA image its chain.
+    pub(super) fn add_mips(
+        &mut self,
+        g: &Gl,
+        id: TextureId,
+        mips: &[MipLevel<'_>],
+        lod_bias: f32,
+    ) -> Result<()> {
+        let asset = self.get_mut(id)?;
+        Self::check_mips(asset, mips)?;
+        if mips.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            (g.active_texture)(gl::TEXTURE0);
+            (g.bind_texture)(gl::TEXTURE_2D, asset.images[0].names[0]);
+            for (i, m) in mips.iter().enumerate() {
+                (g.tex_image_2d)(
+                    gl::TEXTURE_2D,
+                    i as i32 + 1,
+                    gl::RGBA8,
+                    m.width as i32,
+                    m.height as i32,
+                    0,
+                    gl::RGBA,
+                    gl::UNSIGNED_BYTE,
+                    m.pixels.as_ptr().cast(),
+                );
+            }
+            (g.texture_parameter)(gl::TEXTURE_2D, gl::MAX_LEVEL, mips.len() as i32);
+            (g.texture_parameter)(
+                gl::TEXTURE_2D,
+                gl::TEXTURE_MIN_FILTER,
+                super::min_filter(asset.sampler.filter, true),
+            );
+            if lod_bias != 0. && g.profile != gl::Profile::Es {
+                (g.texture_parameter_f)(gl::TEXTURE_2D, gl::TEXTURE_LOD_BIAS, lod_bias);
+            }
+        }
+        asset.mips = mips.len();
+        gl_check(g, "allocate texture mips")
+    }
+    pub(super) fn update_mips(
+        &mut self,
+        g: &Gl,
+        id: TextureId,
+        mips: &[MipLevel<'_>],
+    ) -> Result<()> {
+        let asset = self.get_mut(id)?;
+        if mips.len() != asset.mips {
+            return Err(Error::Invalid("texture mip level count"));
+        }
+        Self::check_mips(asset, mips)?;
+        unsafe {
+            (g.bind_texture)(gl::TEXTURE_2D, asset.images[0].names[0]);
+            for (i, m) in mips.iter().enumerate() {
+                (g.tex_sub_image_2d)(
+                    gl::TEXTURE_2D,
+                    i as i32 + 1,
+                    0,
+                    0,
+                    m.width as i32,
+                    m.height as i32,
+                    gl::RGBA,
+                    gl::UNSIGNED_BYTE,
+                    m.pixels.as_ptr().cast(),
+                );
+            }
+        }
+        Ok(())
+    }
     pub(super) fn validate_update(&self, u: TextureUpdate<'_>) -> Result<()> {
         let asset = self.get(u.texture)?;
         if !asset.dynamic || Shape::of(u.data, self.max_extent)? != asset.shape {
@@ -307,7 +407,12 @@ impl TextureArena {
             // Native additive sampling inherits the most recently applied
             // primary sampler. Keep that logical state when changing copies.
             if i == 0 && version != asset.current {
-                super::apply_sampler(g, &mut asset.images[version].sampler, asset.logical_sampler);
+                super::apply_sampler(
+                    g,
+                    &mut asset.images[version].sampler,
+                    asset.logical_sampler,
+                    asset.mips != 0,
+                );
             }
             (g.tex_sub_image_2d)(
                 gl::TEXTURE_2D,
@@ -404,6 +509,7 @@ mod tests {
             ],
             levels: [0.; 4],
             coeffs: [0.; 4],
+            mips: 0,
         };
         assert_eq!(a.choose(8), Some(1));
         assert_eq!(a.choose(7), None);

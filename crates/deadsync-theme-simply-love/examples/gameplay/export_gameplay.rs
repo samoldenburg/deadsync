@@ -500,6 +500,7 @@ fn sample_state(
                         is_rival: false,
                         is_self,
                         is_fail: false,
+                        server_grade: None,
                     },
                 )
                 .collect(),

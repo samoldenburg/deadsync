@@ -11,6 +11,7 @@ pub fn camera(op: &mut DrawOp) -> &mut u8 {
         DrawOp::Sprite(run) => &mut run.camera,
         DrawOp::Mesh(run) => &mut run.camera,
         DrawOp::TexturedMesh(run) => &mut run.camera,
+        DrawOp::Shader(run) => &mut run.camera,
     }
 }
 
@@ -118,6 +119,7 @@ pub fn pixel_matrix() -> Vec<RenderFrame> {
                         DrawOp::Mesh(run) => {
                             run.vertex_start = (mesh_index % 4) * 6;
                         }
+                        DrawOp::Shader(_) => unreachable!("fixtures hold no theme shaders"),
                     }
                 }
                 frames.push(frame);

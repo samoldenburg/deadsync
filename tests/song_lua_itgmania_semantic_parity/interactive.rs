@@ -1712,7 +1712,9 @@ fn owned_aft_uv_proof_requires_the_composers_actual_capture_handle() {
     let mut frame = RenderFrame {
         clear_color: [0.0; 4], render_targets: Vec::new(), cameras: Vec::new(),
         sprite_instances: Vec::new(), mesh_vertices: Vec::new(),
-        tmesh_instances: Vec::new(), tmesh_geometries: Vec::new(), ops: vec![sprite(handle)],
+        tmesh_instances: Vec::new(), tmesh_geometries: Vec::new(), shader_vertices: Vec::new(),
+ shader_params: Vec::new(),
+ ops: vec![sprite(handle)],
     };
     let expected = Some(AftBacking { image: [854, 480], texture: [1024, 512] });
     assert_eq!(owned_aft_backing(&frame, &composer, &overlays), expected);
