@@ -16,9 +16,10 @@ use deadsync_theme::{AudioCut, ThemeEffect};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-mod aurora;
 mod group_stage;
+mod steps;
 mod strings;
+mod timeline;
 
 const CHART_TYPE: &str = "dance-single";
 const SETTLE_SECONDS: f32 = 0.08;
@@ -60,27 +61,26 @@ const LIST_W: f32 = 346.0;
 const LIST_EDGE: f32 = STAGE_X + STAGE_W + 12.0;
 const STAGE_X: f32 = 28.0;
 const STAGE_W: f32 = 454.0;
-const CHART_H: f32 = 84.0;
-/// A technique that makes up this share of a chart's steps fills its meter.
-const TECH_FULL_SHARE: f32 = 0.2;
+const CHART_H: f32 = 57.0;
 /// The density card: its plot and axis labels end 18px above its foot.
-const DENSITY_H: f32 = 150.0;
+const DENSITY_H: f32 = 174.0;
 /// The chart preview's card, beside the density card at its height.
 const FIELD_W: f32 = 112.0;
 /// The density graph's share of the card it shares with the preview field.
 const DENSITY_W: f32 = STAGE_W - FIELD_W;
+/// The density graph's width: names at its left, the lanes' counts at its right.
+const PLOT_W: f32 = DENSITY_W - ds::PAD * 2.0 - 26.0 - 22.0;
 /// Charts whose notes are kept, newest last.
 const NOTES_KEPT: usize = 8;
 /// After a song's preview is asked for, music heard this soon is still the
 /// last song's.
 const MUSIC_SWITCH: f32 = 0.15;
-const TECHNIQUE_W: f32 = 188.0;
 /// The player's standing, beside technique in the row under the density card.
 const STANDING: Rect = Rect::new(
-    STAGE_X + TECHNIQUE_W + ds::GAP,
-    158.0 + DENSITY_H + ds::GAP,
-    STAGE_W - TECHNIQUE_W - ds::GAP,
-    452.0 - (158.0 + DENSITY_H + ds::GAP),
+    STAGE_X,
+    158.0 + DENSITY_H + 9.0,
+    STAGE_W,
+    456.0 - (158.0 + DENSITY_H + 9.0),
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,20 +122,15 @@ struct Motion {
     nudge: ds::Body,
     /// How open each difficulty's box is, by steps slot.
     fold: [ds::Body; FOLDS],
-    /// The slab's extra lean, following how fast it travels.
-    skew: ds::Body,
-    /// The preview's loudness in each band, and overall, eased.
-    bands: [ds::Body; crate::sound::BANDS],
-    level: ds::Body,
-    /// How firmly the music holds the threads: 0 before it is heard.
-    grip: ds::Body,
+    /// The technique lanes arriving once the chart is read.
+    tech: ds::Body,
     /// Focus rings on the difficulty bar and the board's tabs.
     ring: [ds::Body; 2],
     art: ds::Body,
     backdrop: ds::Body,
     accent: [ds::Body; 3],
     look: [ds::Body; 2],
-    /// The preview's beat, eased so the light swells on it rather than snaps.
+    /// The preview's beat, eased so the selection's light swells on it rather than snaps.
     breath: ds::Body,
     /// Rests at zero; kicked as a new song's art arrives, flaring the light.
     arrive: ds::Body,
@@ -154,6 +149,8 @@ struct Info {
     hash: String,
     chart: Option<ds::AreaChart>,
     average_nps: f32,
+    /// The technique lanes, once the chart's notes are in.
+    tech: Option<ds::Mesh>,
     /// The player's best for each score type, indexed by [`board::Kind`].
     own: [Option<board::Own>; 3],
     boards: Option<CachedPlayerLeaderboardData>,
@@ -203,9 +200,7 @@ pub struct State {
     nudge: f32,
     /// [`Motion::fold`]'s positions, for drawing and hit tests.
     fold: [f32; FOLDS],
-    /// The slab's centre last frame, for its speed.
-    slab_at: Option<f32>,
-    skew: f32,
+    look_steps: steps::Look,
     ring: [f32; 2],
     focus: Focus,
     t: f32,
@@ -255,7 +250,7 @@ const ARRIVE_ZOOM: f32 = 0.05;
 const BREATH: ds::Feel = ds::Feel { hz: 3.2, damping: 1.0 };
 const ARRIVE: ds::Feel = ds::Feel { hz: 0.9, damping: 1.0 };
 
-const LAUNCH: ds::Feel = ds::Feel { hz: 1.7, damping: 1.0 };
+const LAUNCH: ds::Feel = ds::Feel { hz: 1.2, damping: 1.0 };
 const BURST: ds::Feel = ds::Feel { hz: 2.4, damping: 1.0 };
 
 impl Default for State {
@@ -293,8 +288,7 @@ impl Default for State {
             m: Motion::default(),
             nudge: 0.0,
             fold: [0.0; FOLDS],
-            slab_at: None,
-            skew: 0.0,
+            look_steps: steps::Look::default(),
             ring: [0.0; 2],
             focus: Focus::Wheel,
             t: 0.0,
@@ -322,12 +316,6 @@ impl Default for State {
 
 /// Difficulty slots with an accordion box each.
 const FOLDS: usize = 8;
-/// Accordion boxes: closed and open widths and heights, the gap between
-/// them, and how far each leans (as a share of its height).
-const FOLD_CLOSED: (f32, f32) = (42.0, 32.0);
-const FOLD_OPEN: (f32, f32) = (150.0, 32.0);
-const FOLD_GAP: f32 = 0.0;
-const FOLD_LEAN: f32 = ds::SLANT;
 /// How the accordion eases between choices: critically damped, unhurried
 /// enough that the slab is seen to travel.
 const FOLD_FEEL: ds::Feel = ds::Feel { hz: 5.0, damping: 1.0 };
@@ -347,6 +335,11 @@ fn steps_available(song: &SongData) -> Vec<usize> {
     (0..song.steps_len(CHART_TYPE))
         .filter(|i| song.chart_for_steps_index(CHART_TYPE, *i).is_some())
         .collect()
+}
+
+/// `color` as a light on a dark ground: nearer white.
+fn tone_ink(color: ds::Rgb) -> ds::Rgb {
+    ds::mix(color, [1.0; 3], 0.6)
 }
 
 fn difficulty_color(steps: usize) -> ds::Rgb {
@@ -457,7 +450,11 @@ impl State {
         if self.field_notes.len() >= NOTES_KEPT {
             self.field_notes.remove(0);
         }
+        let shown = hash == self.info.hash;
         self.field_notes.push((hash, notes.map(Arc::new)));
+        if shown {
+            self.lay_lanes();
+        }
     }
 
     pub const fn field_options(&self) -> &FieldOptions {
@@ -717,6 +714,17 @@ impl State {
         let mut scene = Vec::with_capacity(8);
         self.push_glass_scene(&mut scene, w, h);
         crate::live_glass::push_targets(out, scene, w, h);
+        if self.rippling() {
+            let mut screen = Vec::with_capacity(512);
+            self.push_screen(&mut screen, w, h);
+            crate::live_glass::push_frame(out, screen, w, h);
+        }
+    }
+
+    /// Whether the chosen song leaves on a lens wave, which needs the whole
+    /// screen as a picture; without shaders or targets it swells into light.
+    fn rippling(&self) -> bool {
+        self.launch.is_some() && self.loaded && self.live_glass && crate::shade::enabled()
     }
 
     fn row(&self) -> Option<Row> {
@@ -756,8 +764,7 @@ impl State {
             .zip(&chart.measure_nps_vec)
             .map(|(time, nps)| (*time, *nps as f32))
             .collect();
-        let width = DENSITY_W - ds::PAD * 2.0 - 26.0;
-        let chart_mesh = ds::area_chart(&samples, first, last, width, CHART_H, difficulty_color(steps));
+        let chart_mesh = ds::area_chart(&samples, first, last, PLOT_W, CHART_H, difficulty_color(steps));
         let average_nps = chart.stats.total_steps as f32 / (last - first).max(1.0);
         let travel = self.field_options.travel(song, chart);
 
@@ -791,11 +798,21 @@ impl State {
             hash,
             chart: chart_mesh,
             average_nps,
+            tech: None,
             own,
             boards: None,
             asked: false,
             travel,
         };
+        self.m.tech = ds::Body::at(0.0);
+        self.lay_lanes();
+    }
+
+    /// Lay out the technique lanes, if the chart's notes have been read.
+    fn lay_lanes(&mut self) {
+        self.info.tech = self.chart().zip(self.notes()).map(|((song, chart, steps), notes)| {
+            timeline::mesh(notes.tech(), chart.first_second, song.precise_last_second(), [PLOT_W, CHART_H], difficulty_color(steps))
+        });
     }
 
     fn selection_effect(&mut self) -> ProtoEffect {
@@ -895,6 +912,7 @@ impl State {
         for (body, zone) in m.ring.iter_mut().zip([Focus::Steps, Focus::Board]) {
             body.step(if focus == zone { 1.0 } else { 0.0 }, ds::TIGHT, dt);
         }
+        m.tech.step(if self.info.tech.is_some() { 1.0 } else { 0.0 }, ds::SMOOTH, dt);
         m.art.step(1.0, ds::SMOOTH, dt);
         m.backdrop.step(1.0, ds::LAZY, dt);
         for (body, target) in m.accent.iter_mut().zip(self.accent_target) {
@@ -922,16 +940,6 @@ impl State {
         self.m.live.step(if live { 1.0 } else { 0.0 }, ds::SMOOTH, dt);
         self.live = self.m.live.pos.clamp(0.0, 1.0);
         self.pulse = self.beat_pulse(dt);
-        self.step_sound(dt);
-        // The slab leans into its travel, and straightens as it lands.
-        let at = self.slab().map(|(r, _, _)| r.x + r.w * 0.5);
-        let speed = match (at, self.slab_at) {
-            (Some(now), Some(then)) if dt > 0.0 && (now - then).abs() < 60.0 => (now - then) / dt,
-            _ => 0.0,
-        };
-        self.slab_at = at;
-        self.m.skew.step((speed * 0.01).clamp(-9.0, 9.0), ds::TIGHT, dt);
-        self.skew = self.m.skew.pos;
         self.step_light(dt);
         self.step_strings(dt);
         self.bursts.retain_mut(|(_, _, body)| {
@@ -1025,6 +1033,11 @@ impl State {
         self.select((from + delta).clamp(0, last) as usize);
     }
 
+    #[doc(hidden)]
+    pub fn set_steps_look(&mut self, n: usize) {
+        self.look_steps = steps::Look::ALL[n % steps::Look::ALL.len()];
+    }
+
     fn shift_steps(&mut self, forward: bool) {
         let Some((_, song)) = self.song() else {
             return;
@@ -1045,26 +1058,6 @@ impl State {
             self.restage(0.5);
             self.land();
         }
-    }
-
-    /// The difficulty accordion of the selected song as (steps slot, box,
-    /// openness 0-1). Boxes grow and shrink on springs; neighbours ride along.
-    fn difficulty_blocks(&self) -> Vec<(usize, Rect, f32)> {
-        let Some((song, _, _)) = self.chart() else {
-            return Vec::new();
-        };
-        let mut x = STAGE_X;
-        steps_available(song)
-            .into_iter()
-            .map(|slot| {
-                let open = self.fold[slot.min(FOLDS - 1)];
-                let w = (FOLD_OPEN.0 - FOLD_CLOSED.0).mul_add(open, FOLD_CLOSED.0);
-                let h = (FOLD_OPEN.1 - FOLD_CLOSED.1).mul_add(open, FOLD_CLOSED.1);
-                let block = Rect::new(x, FOLD_Y - h * 0.5, w, h);
-                x += w + FOLD_GAP;
-                (slot, block, open)
-            })
-            .collect()
     }
 
     /// Start on a song plays it; on a series or pack it opens or closes it.
@@ -1281,6 +1274,10 @@ impl State {
                     .into_iter()
                     .find(|(_, r, _)| x >= r.x && x <= r.x + r.w && y >= r.y - 4.0 && y <= r.y + r.h + 4.0)
                 {
+                    // On trial: a click on the choice shows the next design.
+                    if self.chart().is_some_and(|(_, _, steps)| steps == slot) {
+                        self.look_steps = self.look_steps.next();
+                    }
                     self.set_steps(slot);
                 } else if let Some(kind) = board::tab_at(STANDING, &self.board_pane().tabs(), x, y) {
                     self.pick_board(kind);
@@ -1309,7 +1306,7 @@ impl State {
         ThemeEffect::None
     }
 
-    /// Advance the ambient light: the beat it breathes with, the flare
+    /// Advance the light: the beat the selection breathes with, the flare
     /// of a new song arriving, and the lean it takes from the wheel.
     fn step_light(&mut self, dt: f32) {
         let m = &mut self.m;
@@ -1334,6 +1331,11 @@ impl State {
         [self.backdrop_frame(w, h, 0.0), self.backdrop_frame(w, h, 1.0 - self.backdrop_alpha)]
     }
 
+    /// What Proto's shaders see of the pointer and the preview.
+    fn light(&self) -> crate::shade::Light {
+        crate::shade::Light { time: self.t, tilt: self.look, level: self.m.breath.pos.clamp(0.0, 1.0) }
+    }
+
     /// What glass panes on this screen see through.
     fn frost(&self, w: f32, h: f32) -> ds::Frost {
         ds::Frost {
@@ -1341,6 +1343,8 @@ impl State {
             frames: self.backdrop_frames(w, h),
             accent: self.accent,
             live: self.live_glass.then(|| (crate::live_glass::OUTPUT, Rect::new(0.0, 0.0, w, h))),
+            // Glass is part of the room: it does not follow the music.
+            light: crate::shade::Light { level: 0.3, ..self.light() },
         }
     }
 
@@ -1367,7 +1371,7 @@ impl State {
     fn push_glass_scene_inner(&self, actors: &mut Vec<Actor>, w: f32, h: f32) {
         ds::quad(actors, Rect::new(0.0, 0.0, w, h), [ds::BG[0], ds::BG[1], ds::BG[2], 1.0], 0);
         self.push_backdrop_art(actors, w, h);
-        self.push_light(actors, w, h, true);
+        self.push_light(actors, w, h);
     }
 
     fn push_backdrop(&self, actors: &mut Vec<Actor>, w: f32, h: f32) {
@@ -1382,18 +1386,17 @@ impl State {
             let dim = stage.mul_add(SCRIM_STAGE - SCRIM, SCRIM);
             1.0 - (1.0 - dim) * (1.0 - corner * SCRIM_VIGNETTE)
         }, 1);
-        self.push_light(actors, w, h, false);
+        self.push_light(actors, w, h);
     }
 
     /// The song's colour hangs in the room as a few soft pools of light,
     /// each drifting on its own slow orbit and at its own depth, so the
-    /// pointer and the wheel move them by different amounts. They breathe
-    /// with the preview's beat and flare as a new song's art arrives.
-    fn push_light(&self, actors: &mut Vec<Actor>, w: f32, h: f32, blurred: bool) {
-        let breath = self.m.breath.pos.clamp(0.0, 1.0);
+    /// pointer and the wheel move them by different amounts. They flare as a
+    /// new song's art arrives.
+    fn push_light(&self, actors: &mut Vec<Actor>, w: f32, h: f32) {
         let arrive = self.m.arrive.pos.clamp(0.0, 1.5);
         let sway = self.m.sway.pos;
-        let glow = arrive.mul_add(0.35, breath.mul_add(0.9, 1.0));
+        let glow = arrive.mul_add(0.35, 1.15);
         // (centre, semi-axes, tilt, depth, orbit periods, strength, whiteness)
         let pools = [
             ((STAGE_X + 300.0, 34.0), (420.0, 150.0), -6.0, 1.0, (29.0, 23.0), 0.26, 0.0),
@@ -1408,13 +1411,27 @@ impl State {
             let color = ds::mix(self.accent, [1.0; 3], white);
             ds::pool(actors, x, y, rx, ry, tilt, color, strength * glow, 1);
         }
-        crate::perf::section("aurora", || self.push_aurora(actors, w, h, blurred));
     }
 
     pub fn push_actors(&self, actors: &mut Vec<Actor>) {
         crate::perf::frame();
         let w = screen_width();
         let h = screen_height();
+        if self.rippling() {
+            let ripple = crate::shade::Material::Ripple {
+                origin: [w - LIST_W * 0.5, h * 0.5],
+                through: self.m.launch.pos.clamp(0.0, 1.0),
+                bend: 20.0,
+                colour: ds::mix(self.accent, [1.0; 3], 0.25),
+                behind: [ds::BG[0] * 0.5, ds::BG[1] * 0.5, ds::BG[2] * 0.5],
+            };
+            crate::shade::push(actors, Rect::new(0.0, 0.0, w, h), crate::shade::Shape::Round(0.0), ripple, 0.0, 1.0, self.light(), 0);
+            return;
+        }
+        self.push_screen(actors, w, h);
+    }
+
+    fn push_screen(&self, actors: &mut Vec<Actor>, w: f32, h: f32) {
         crate::perf::section("backdrop", || self.push_backdrop(actors, w, h));
         if !self.loaded {
             let (done, total) = self.progress;
@@ -1437,7 +1454,7 @@ impl State {
             let life = body.pos.clamp(0.0, 1.0);
             ds::burst(actors, *x, *y, life.mul_add(70.0, 8.0), self.accent, (1.0 - life) * 0.8, 50);
         }
-        if self.launch.is_some() {
+        if self.launch.is_some() && !self.rippling() {
             // The chosen song swells into light before the cut to gameplay.
             let life = self.m.launch.pos.clamp(0.0, 1.0);
             ds::burst(actors, w - LIST_W * 0.5, h * 0.5, life.mul_add(900.0, 60.0), self.accent, life, 60);
@@ -1536,6 +1553,17 @@ impl State {
     /// The glow that calls out the selection, rising with it.
     fn push_glow(&self, actors: &mut Vec<Actor>, s: &Slot) {
         if s.lit > 0.01 {
+            if crate::shade::enabled() {
+                // Over the neighbouring rows, so it lights them too.
+                let warm = [self.accent[2], self.accent[0], self.accent[1]];
+                let light = crate::shade::Material::EdgeLight {
+                    colours: [self.accent, ds::mix(self.accent, warm, 0.45)],
+                    strength: self.nudge.mul_add(0.2, 0.6),
+                };
+                let shape = crate::shade::Shape::Round(ROW_RADIUS);
+                crate::shade::push(actors, s.rect, shape, light, 60.0, s.fade * s.lit, self.light(), 7);
+                return;
+            }
             let glow = (0.5 + self.pulse * 0.3 + self.nudge * 0.25) * s.fade * s.lit;
             ds::glow_rounded(actors, s.rect, ROW_RADIUS, self.accent, 18.0, glow, 3);
         }
@@ -1692,11 +1720,29 @@ impl State {
         let tw = STAGE_X + STAGE_W - tx;
         Label::new(&song.title, 30.0, ds::TEXT).bold().alpha(a).fit(tw).draw(actors, tx, 36.0 + lift(0), 10);
         Label::new(&song.artist, ds::BODY, ds::TEXT_DIM).alpha(a).fit(tw).draw(actors, tx, 62.0 + lift(0), 10);
-        let bpm = song.formatted_chart_display_bpm(Some(chart)) + " BPM";
-        ds::chip(actors, tx, 86.0 + lift(0), 92.0, &bpm, ds::with_alpha([0.0; 3], 0.45 * a), ds::TEXT, 6);
+        // The tempo and what the chart is made of, as far as there is room.
+        let s = &chart.stats;
+        let figures = [
+            (song.formatted_chart_display_bpm(Some(chart)), "BPM"),
+            (s.total_steps.to_string(), "steps"),
+            (s.holds.to_string(), "holds"),
+            (s.mines.to_string(), "mines"),
+            (s.rolls.to_string(), "rolls"),
+        ];
+        let mut x = tx;
+        for (value, unit) in figures.iter().filter(|(value, _)| value != "0") {
+            let value_w = value.chars().map(|c| if c.is_ascii_digit() { 7.2 } else { 4.2 }).sum::<f32>() + 3.0;
+            let unit_w = unit.len() as f32 * 5.4;
+            if x + value_w + unit_w > STAGE_X + STAGE_W {
+                break;
+            }
+            Label::new(value, ds::LABEL, ds::TEXT).bold().alpha(a).draw(actors, x, 86.0 + lift(0), 10);
+            Label::new(unit, 11.0, ds::TEXT_DIM).alpha(a).draw(actors, x + value_w, 86.0 + lift(0), 10);
+            x += value_w + unit_w + 9.0;
+        }
 
         let a = part(1);
-        let bx = self.push_accordion(actors, song, lift(1), a) + 10.0;
+        let bx = self.push_steps(actors, song, lift(1), a) + 10.0;
         // Who made the chart, and what they called it.
         let author = [&chart.step_artist, &chart.description, &chart.chart_name]
             .into_iter()
@@ -1727,144 +1773,16 @@ impl State {
         divider.vline(card.x + FIELD_W, card.y + 14.0, card.y + card.h - 14.0, 0.0, ds::with_alpha(ds::TEXT, 0.13 * part(2)));
         divider.draw(actors, 5);
         crate::perf::section("stage.density", || self.push_density(actors, song, chart, tone, Rect::new(card.x + FIELD_W, card.y, DENSITY_W, card.h), part(2)));
-        let technique = Rect::new(STAGE_X, STANDING.y + lift(3), TECHNIQUE_W, STANDING.h);
-        self.push_technique(actors, frost, chart, tone, technique, part(3));
-        let standing = Rect::new(STANDING.x, STANDING.y + lift(4), STANDING.w, STANDING.h);
-        crate::perf::section("stage.board", || board::draw(actors, &self.board_pane(), &self.m.board, frost, standing, part(4), self.t));
+        let standing = Rect::new(STANDING.x, STANDING.y + lift(3), STANDING.w, STANDING.h);
+        crate::perf::section("stage.board", || board::draw(actors, &self.board_pane(), &self.m.board, frost, standing, part(3), self.t));
         // Focus: a ring of light round the board's tabs.
         let pane = self.board_pane();
         if let Some(track) = board::tab_track(standing, pane.tabs().len()).filter(|_| self.ring[1] > 0.01) {
             let ring = Rect::new(track.x - 3.0, track.y - 3.0, track.w + 6.0, track.h + 6.0);
-            let k = self.ring[1] * part(4);
+            let k = self.ring[1] * part(3);
             ds::glow_rounded(actors, ring, ring.h * 0.5, ds::TEXT, 6.0, 0.18 * k, 9);
             ds::outline(actors, ring, ring.h * 0.5, 1.5, ds::with_alpha(ds::TEXT, 0.85 * k), 9);
         }
-    }
-
-    /// The lit slab of the accordion as (rectangle, colour, strength): the
-    /// boxes' rectangles and colours averaged by how open each is, so as one
-    /// box closes and another opens the slab slides and stretches between
-    /// them.
-    fn slab(&self) -> Option<(Rect, ds::Rgb, f32)> {
-        let blocks = self.difficulty_blocks();
-        let total: f32 = blocks.iter().map(|b| b.2).sum();
-        if total < 0.02 {
-            return None;
-        }
-        let mut acc = [0.0_f32; 7];
-        for (slot, r, open) in &blocks {
-            let c = difficulty_color(*slot);
-            for (k, v) in [r.x, r.w, r.y, r.h, c[0], c[1], c[2]].into_iter().enumerate() {
-                acc[k] += v * open / total;
-            }
-        }
-        Some((Rect::new(acc[0], acc[2], acc[1], acc[3]), [acc[4], acc[5], acc[6]], total.min(1.0)))
-    }
-
-    /// The difficulty selector: one slanted box. Every chart has a place
-    /// along it; the chosen one's place is wide enough for its name, the
-    /// others just hold their meters. As the choice moves, places trade
-    /// width so the contents slide sideways, and the box's colour, a light
-    /// pooled under the choice, slides and blends with them. Nothing in it
-    /// moves vertically. Returns the box's right end.
-    fn push_accordion(&self, actors: &mut Vec<Actor>, song: &SongData, dy: f32, a: f32) -> f32 {
-        let places: Vec<(usize, Rect, f32)> = self
-            .difficulty_blocks()
-            .into_iter()
-            .map(|(slot, r, open)| (slot, Rect::new(r.x, r.y + dy, r.w, r.h), open))
-            .collect();
-        let (Some(first), Some(last)) = (places.first(), places.last()) else {
-            return STAGE_X;
-        };
-        let bx = Rect::new(first.1.x, first.1.y, last.1.x + last.1.w - first.1.x, first.1.h);
-        let lean = bx.h * FOLD_LEAN;
-        // The choice as one place: rectangles and colours averaged by
-        // openness, so mid-change it sits between the two.
-        let (light, color, k) = self.slab().unwrap_or((bx, ds::TEXT_DIM, 0.0));
-        let centre = light.x - bx.x + light.w * 0.5;
-        let flare = self.pulse.mul_add(0.25, 0.45) + self.nudge * 0.35;
-
-        if crate::shade::enabled() {
-            // One lit slab: base, light, gloss, stripes, rim and glow together.
-            crate::shade::push(
-                actors,
-                bx,
-                crate::shade::Shape::Slant(lean),
-                crate::shade::Material::Slab {
-                    lit: color,
-                    base: ds::mix(ds::BG, color, 0.16),
-                    alpha: 0.96 * a,
-                    centre,
-                    reach: light.w * 0.5,
-                    open: k,
-                    skew: self.skew,
-                    pointer: -999.0,
-                },
-                24.0,
-                1.0,
-                crate::shade::Light { time: self.t, tilt: [0.0; 2], level: flare },
-                4,
-            );
-        } else {
-            ds::slant_glow(actors, bx, lean, color, self.pulse.mul_add(4.0, 10.0), flare * k * a, 3);
-            // The box and its light in one mesh: the light (full colour across
-            // the choice, falling away either side) composed over the dark base
-            // per stop, so no two antialiased edges stack.
-            let base = ds::mix(ds::BG, color, 0.18);
-            let base_a = 0.94 * a;
-            let reach = light.w * 0.5;
-            let stops: Vec<(f32, [f32; 4])> = (0..=40)
-                .map(|n| {
-                    let x = n as f32 / 40.0 * bx.w;
-                    let d = ((x - centre).abs() - reach * 0.75).max(0.0) / (reach * 0.9 + 20.0);
-                    let s = (-d * d * 2.2).exp() * k * 0.95 * a;
-                    let out_a = s.mul_add(1.0 - base_a, base_a);
-                    let rgb: [f32; 3] = std::array::from_fn(|i| (color[i] * s + base[i] * base_a * (1.0 - s)) / out_a.max(1e-4));
-                    (x, [rgb[0], rgb[1], rgb[2], out_a])
-                })
-                .collect();
-            ds::slant_wash(actors, bx, lean, &stops, 4);
-            // Gloss across the top half of the whole box.
-            let gloss = Rect::new(bx.x + lean * 0.52, bx.y, bx.w, bx.h * 0.48);
-            ds::slant(actors, gloss, lean * 0.48, [1.0, 1.0, 1.0, 0.13 * a], 1.0, 0.0, 6);
-            // Racing stripes ride the choice's leading edge, leaning into travel.
-            for (dx, w, s) in [(6.0, 3.5, 0.8), (12.5, 1.8, 0.5)] {
-                let stripe = Rect::new(light.x + dx, bx.y, w, bx.h);
-                ds::slant(actors, stripe, lean + self.skew, [1.0, 1.0, 1.0, s * k * a], 1.0, 1.0, 7);
-            }
-            ds::slant_outline(actors, bx, lean, 1.0, ds::with_alpha(ds::mix(color, ds::TEXT, 0.55), 0.55 * a), 8);
-        }
-        if self.ring[0] > 0.01 {
-            let ring = Rect::new(bx.x - 4.0, bx.y - 4.0, bx.w + 8.0, bx.h + 8.0);
-            let lean = ring.h * FOLD_LEAN;
-            ds::slant_outline(actors, ring, lean, 1.5, ds::with_alpha(ds::TEXT, 0.85 * self.ring[0] * a), 9);
-        }
-
-        // Contents: each place's meter (and the choice's name), with a pip
-        // of its colour beneath; all slide with the places.
-        let ink = ds::ink_on(color);
-        for (slot, r, open) in &places {
-            let Some(chart) = song.chart_for_steps_index(CHART_TYPE, *slot) else {
-                continue;
-            };
-            let lit = open * open * (3.0 - 2.0 * open);
-            let own = difficulty_color(*slot);
-            let cy = r.y + r.h * 0.5 - 1.0;
-            let size = (22.0 - ds::HEADING).mul_add(lit, ds::HEADING);
-            let text = chart.meter.to_string();
-            let half = text.len() as f32 * size * 0.29;
-            let (closed_x, open_x) = (r.x + lean * 0.5 + r.w * 0.5, r.x + r.w + lean * 0.5 - 14.0 - half);
-            let mx = (open_x - closed_x).mul_add(lit, closed_x);
-            Label::new(&text, size, ds::mix(own, ink, lit)).bold().alpha(a).align(Align::Center).draw(actors, mx, cy, 10);
-            let pip = Rect::new(r.x + lean * 0.12 + r.w * 0.5 - 7.0, r.y + r.h - 5.0, 14.0, 2.0);
-            ds::slant(actors, pip, lean * 0.06, ds::with_alpha(own, (1.0 - lit) * 0.9 * a), 1.0, 1.0, 9);
-            let name = lit.powi(3);
-            if name > 0.02 {
-                Label::new(&ds::difficulty_name(&chart.difficulty).to_uppercase(), ds::LABEL, ink).bold()
-                    .alpha(name * a).fit(r.w - 64.0).draw(actors, r.x + lean * 0.5 + 24.0, cy, 10);
-            }
-        }
-        bx.x + bx.w + lean
     }
 
     fn board_pane(&self) -> board::Pane<'_> {
@@ -1913,7 +1831,7 @@ impl State {
             fx -= value.len() as f32 * 9.5 + 16.0;
         }
 
-        let plot = Rect::new(area.x + ds::PAD + 26.0, area.y + 36.0, area.w - ds::PAD * 2.0 - 26.0, CHART_H);
+        let plot = Rect::new(area.x + ds::PAD + 26.0, area.y + 36.0, PLOT_W, CHART_H);
         let Some(graph) = &self.info.chart else {
             Label::new("No step data", ds::LABEL, ds::TEXT_DIM).alpha(a).align(Align::Center)
                 .draw(actors, plot.x + plot.w * 0.5, plot.y + plot.h * 0.5, 10);
@@ -1924,7 +1842,9 @@ impl State {
         let (first, last) = (chart.first_second, song.precise_last_second());
         let span = (last - first).max(1.0);
         let frame = graph::Plot::new(plot, (0.0, span), (0.0, graph.scale.top));
-        let axis_y = plot.y + plot.h + 4.0;
+        let axis_y = plot.y + plot.h + timeline::HEIGHT + 3.0;
+        let pointed = self.pointed_measure(plot, first, span);
+        self.push_timeline(actors, plot, pointed, first, span, a);
         let mut back = graph::Sketch::with_capacity(96);
         frame.grid(&mut back, &graph.scale, ds::with_alpha(ds::TEXT, 0.11 * a), ds::with_alpha(ds::TEXT, 0.3 * a));
         let mut mark = 30.0;
@@ -1948,7 +1868,7 @@ impl State {
             [plot.x + x, plot.y + graph.height_at(x)]
         });
         if let Some([x, y]) = playhead {
-            over.vline(x, y, plot.y + plot.h, 1.0, ds::with_alpha(tone, 0.35 * a));
+            over.vline(x, y, plot.y + plot.h + timeline::HEIGHT, 1.0, ds::with_alpha(tone, 0.35 * a));
         }
         let average_y = frame.py(self.info.average_nps.min(graph.scale.top));
         over.dashes(plot.x, plot.x + plot.w, average_y, 1.0, 5.0, 5.0, ds::with_alpha(ds::TEXT, 0.45 * a));
@@ -1960,8 +1880,10 @@ impl State {
         Label::new("0:00", 10.0, ds::TEXT_FAINT).alpha(a).draw(actors, plot.x, axis_y + 8.0, 10);
         Label::new(&clock(span), 10.0, ds::TEXT_FAINT).alpha(a).align(Align::Right)
             .draw(actors, plot.x + plot.w, axis_y + 8.0, 10);
-        if !chart.simple_breakdown.is_empty() {
-            Label::new(&chart.simple_breakdown, ds::LABEL, ds::TEXT_DIM).alpha(a).align(Align::Center).fit(plot.w - 80.0)
+        let pointed = pointed.and_then(|measure| self.measure_note(chart, measure));
+        let note = pointed.as_ref().unwrap_or(&chart.simple_breakdown);
+        if !note.is_empty() {
+            Label::new(note, ds::LABEL, ds::TEXT_DIM).alpha(a).align(Align::Center).fit(plot.w - 80.0)
                 .draw(actors, plot.x + plot.w * 0.5, axis_y + 8.0, 10);
         }
     }
@@ -1980,51 +1902,5 @@ impl State {
             live: self.live,
         };
         field::push(actors, &view, area, a);
-    }
-
-    /// The chart's make-up, then technique as a share of its steps, so charts
-    /// compare fairly.
-    fn push_technique(&self, actors: &mut Vec<Actor>, frost: &ds::Frost, chart: &ChartData, tone: ds::Rgb, area: Rect, a: f32) {
-        ds::glass_card(actors, frost, area, a, 2);
-        let rise = self.m.parts[3].pos.clamp(0.0, 1.0);
-        let (left, right) = (area.x + ds::PAD, area.x + area.w - ds::PAD);
-        // What the chart is made of, as figures heading the card: the step
-        // total is also what every technique bar below is a share of.
-        let s = &chart.stats;
-        let column = (right - left) / 4.0;
-        for (n, (count, unit)) in [(s.total_steps, "steps"), (s.holds, "holds"), (s.mines, "mines"), (s.rolls, "rolls")]
-            .into_iter()
-            .enumerate()
-        {
-            let x = left + n as f32 * column;
-            Label::new(&format!("{:.0}", count as f32 * rise), 13.0, ds::TEXT).bold().alpha(a).fit(column - 3.0)
-                .draw(actors, x, area.y + 18.0, 10);
-            Label::new(unit, 10.0, ds::TEXT_DIM).alpha(a).draw(actors, x, area.y + 31.0, 10);
-        }
-        let mut bars = graph::Sketch::with_capacity(400);
-        bars.hline(left, right, area.y + 42.0, 0.0, ds::with_alpha(ds::TEXT, 0.13 * a));
-        let steps = chart.stats.total_steps.max(1) as f32;
-        let t = &chart.tech_counts;
-        let items = [
-            ("Crossovers", t.crossovers),
-            ("Footswitches", t.footswitches),
-            ("Sideswitches", t.sideswitches),
-            ("Jacks", t.jacks),
-            ("Brackets", t.brackets),
-            ("Jumps", chart.stats.jumps),
-        ];
-        let (bar_x, bar_end) = (left + 74.0, right - 28.0);
-        for (n, (name, count)) in items.into_iter().enumerate() {
-            let y = area.y + 54.0 + n as f32 * 12.6;
-            let share = (count as f32 / steps / TECH_FULL_SHARE).clamp(0.0, 1.0) * rise;
-            Label::new(name, 10.5, ds::TEXT_DIM).alpha(a).draw(actors, left, y, 10);
-            let track = Rect::new(bar_x, y - 2.0, bar_end - bar_x, 4.0);
-            let mut back = ds::SURFACE_RAISED;
-            back[3] *= a;
-            bars.track(track, share, 4.0, back, ds::with_alpha(tone, a));
-            Label::new(&format!("{:.0}", count as f32 * rise), 10.5, ds::TEXT).bold().alpha(a).align(Align::Right)
-                .draw(actors, right, y, 10);
-        }
-        bars.draw(actors, 6);
     }
 }

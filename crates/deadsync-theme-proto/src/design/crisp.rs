@@ -332,12 +332,40 @@ enum Cached {
     Textured(Arc<[TexturedMeshVertex]>),
 }
 
-thread_local! {
-    static CACHE: RefCell<HashMap<u64, Cached>> = RefCell::new(HashMap::new());
+/// Shapes in two generations. When the young one fills up it becomes the old
+/// one and the previous old one is dropped; anything drawn in between moves
+/// back to the young. Emptying a single cache instead would rebuild every
+/// shape on screen in one frame, a visible hitch while scrolling.
+#[derive(Default)]
+struct ShapeCache {
+    young: HashMap<u64, Cached>,
+    old: HashMap<u64, Cached>,
 }
 
-/// Bound on cached shapes; animated sizes would otherwise grow it forever.
-const CACHE_LIMIT: usize = 4096;
+/// Bound on each generation; animated sizes would otherwise grow it forever.
+const GENERATION_LIMIT: usize = 4096;
+
+impl ShapeCache {
+    fn get(&mut self, key: u64) -> Option<Cached> {
+        if let Some(hit) = self.young.get(&key) {
+            return Some(hit.clone());
+        }
+        let hit = self.old.remove(&key)?;
+        self.insert(key, hit.clone());
+        Some(hit)
+    }
+
+    fn insert(&mut self, key: u64, value: Cached) {
+        if self.young.len() >= GENERATION_LIMIT {
+            self.old = std::mem::take(&mut self.young);
+        }
+        self.young.insert(key, value);
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<ShapeCache> = RefCell::new(ShapeCache::default());
+}
 
 fn key(kind: u8, values: &[f32]) -> u64 {
     let mut h = DefaultHasher::new();
@@ -352,17 +380,11 @@ fn key(kind: u8, values: &[f32]) -> u64 {
 }
 
 fn cached(key: u64, build: impl FnOnce() -> Cached) -> Cached {
-    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(hit) = CACHE.with(|c| c.borrow_mut().get(key)) {
         return hit;
     }
     let value = build();
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() >= CACHE_LIMIT {
-            c.clear();
-        }
-        c.insert(key, value.clone());
-    });
+    CACHE.with(|c| c.borrow_mut().insert(key, value.clone()));
     value
 }
 
@@ -1313,6 +1335,8 @@ pub struct Frost {
     /// see [`crate::live_glass`]) and the canvas rectangle it covers. When
     /// set, panes sample it instead of `layers`.
     pub live: Option<(TextureHandle, Rect)>,
+    /// Time and loudness, for the light moving in shader glass.
+    pub light: crate::shade::Light,
 }
 
 impl Frost {
@@ -1323,6 +1347,7 @@ impl Frost {
             frames: [Rect::new(0.0, 0.0, 1.0, 1.0); 2],
             accent: [1.0; 3],
             live: None,
+            light: crate::shade::Light::default(),
         }
     }
 
@@ -1349,9 +1374,37 @@ const GLASS_BARE: [f32; 4] = [0.07, 0.08, 0.11, 0.6];
 /// A frosted-glass pane: the blurred scene art behind `r` (lined up with the
 /// backdrop), dimmed under a dark tint so text on it reads, with a soft top
 /// sheen and a hairline rim lit from above. `lift` (0..1) brightens it, for hover. About six cached meshes.
-#[allow(clippy::too_many_arguments)]
 pub fn glass(actors: &mut Vec<Actor>, frost: &Frost, r: Rect, radius: f32, alpha: f32, lift: f32, z: i16) {
+    pane(actors, frost, r, radius, alpha, lift, 0.0, z);
+}
+
+/// How wide the bent rim of shader glass is, and how far it bends what is
+/// behind, in canvas pixels. Small panes get a rim in proportion.
+const LENS_DEPTH: f32 = 11.0;
+const LENS_BEND: f32 = 20.0;
+
+/// [`glass`] with light rippling through it as through water, `water` 0-1
+/// (shader glass only).
+#[allow(clippy::too_many_arguments)]
+fn pane(actors: &mut Vec<Actor>, frost: &Frost, r: Rect, radius: f32, alpha: f32, lift: f32, water: f32, z: i16) {
+    use crate::shade;
     if r.w <= 0.0 || r.h <= 0.0 || alpha <= 0.0 {
+        return;
+    }
+    if let Some((_, frame)) = frost.live.filter(|_| shade::enabled()) {
+        let depth = LENS_DEPTH.min(r.h * 0.22);
+        let material = shade::Material::Glass {
+            uv: frame_uv(frame, r),
+            depth,
+            bend: LENS_BEND * depth / LENS_DEPTH,
+            water,
+            water_colour: super::mix(frost.accent, [0.45, 0.65, 1.0], 0.5),
+            show: GLASS_SHOW_LIVE * lift.mul_add(0.25, 1.0),
+            tint: [GLASS_TINT[0], GLASS_TINT[1], GLASS_TINT[2], GLASS_TINT[3] * lift.mul_add(-0.3, 1.0)],
+            edge: super::mix([1.0; 3], frost.accent, 0.2),
+            lift,
+        };
+        shade::push(actors, r, shade::Shape::Round(clamp_radius(r.w, r.h, radius)), material, 1.0, alpha, frost.light, z);
         return;
     }
     let live = frost.live.is_some();
@@ -1400,7 +1453,7 @@ pub fn glass(actors: &mut Vec<Actor>, frost: &Frost, r: Rect, radius: f32, alpha
 /// [`glass`] pane at `z + 1`. Draw contents from `z + 2` up.
 pub fn glass_card(actors: &mut Vec<Actor>, frost: &Frost, r: Rect, alpha: f32, z: i16) {
     shadow_rounded(actors, r, super::RADIUS, 18.0, 6.0, 0.4 * alpha, z);
-    glass(actors, frost, r, super::RADIUS, alpha, 0.0, z + 1);
+    pane(actors, frost, r, super::RADIUS, alpha, 0.0, 0.5, z + 1);
 }
 
 // ---- strokes --------------------------------------------------------------
@@ -1874,6 +1927,7 @@ mod glass_tests {
             frames: [Rect::new(-40.0, -20.0, 940.0, 520.0); 2],
             accent: [1.0, 0.5, 0.2],
             live: None,
+            light: crate::shade::Light::default(),
         }
     }
 
@@ -1988,5 +2042,23 @@ mod stroke_tests {
         assert!(worst < 1.0 + 1e-3, "a point is covered {worst} times over");
         // A branch that failed to join is drawn over the trunk, covering it twice.
         assert!(solid > 500, "the stroke has a solid core");
+    }
+}
+
+#[cfg(test)]
+mod shape_cache_tests {
+    use super::*;
+
+    #[test]
+    fn shapes_in_use_survive_the_cache_filling_up() {
+        let mut cache = ShapeCache::default();
+        let shape = || Cached::Flat(Vec::new().into());
+        cache.insert(u64::MAX, shape());
+        for key in 0..GENERATION_LIMIT as u64 * 5 {
+            assert!(cache.get(u64::MAX).is_some(), "dropped at {key}");
+            cache.insert(key, shape());
+            assert!(cache.young.len() + cache.old.len() <= GENERATION_LIMIT * 2);
+        }
+        assert!(cache.get(0).is_none());
     }
 }

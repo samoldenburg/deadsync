@@ -298,12 +298,17 @@ pub struct FieldNotes {
     /// The longest hold, so a walk back from now knows when to stop.
     longest: f32,
     timing: TimingData,
+    tech: crate::tech::Profile,
 }
 
 impl FieldNotes {
     /// The song beat at `time` seconds into the music.
     pub(crate) fn beat_at(&self, time: f32) -> f32 {
         self.timing.get_beat_for_time(time)
+    }
+
+    pub(crate) const fn tech(&self) -> &crate::tech::Profile {
+        &self.tech
     }
 
     fn displayed(&self, beat: f32) -> f32 {
@@ -379,7 +384,7 @@ impl FieldNotes {
             holds.sort_by(|a, b| a.start.total_cmp(&b.start));
         }
         let longest = holds.iter().map(|hold| hold.end - hold.start).fold(0.0, f32::max);
-        Self { rows, holds, longest, timing: timing.clone() }
+        Self { rows, holds, longest, timing: timing.clone(), tech: crate::tech::Profile::of(chart) }
     }
 }
 

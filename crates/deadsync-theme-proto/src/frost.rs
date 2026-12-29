@@ -84,6 +84,12 @@ pub fn thumbnail(path: &Path, bounds: (u32, u32)) -> Option<RgbaImage> {
     Some(resize_triangle(&source, size(w), size(h)))
 }
 
+/// `image` stretched to exactly `size`, whatever its shape.
+#[must_use]
+pub fn stretched(image: &RgbaImage, size: (u32, u32)) -> RgbaImage {
+    if image.dimensions() == size { image.clone() } else { resize_triangle(image, size.0, size.1) }
+}
+
 /// The `w` x `h` part of `image` at (`x`, `y`).
 #[must_use]
 pub fn crop(image: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> RgbaImage {

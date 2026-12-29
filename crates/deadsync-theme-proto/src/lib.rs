@@ -27,7 +27,7 @@ pub mod mips;
 mod pad_test;
 mod perf;
 mod results;
-mod sound;
+pub mod tech;
 mod style;
 mod title;
 mod type_test;
@@ -497,6 +497,12 @@ pub fn pointer(state: &mut State, screen: ProtoScreen, event: Pointer) -> ProtoE
         ProtoScreen::Title => state.title.pointer(event),
         _ => ThemeEffect::None,
     }
+}
+
+/// Show difficulty selector design `n`, for comparison renders.
+#[doc(hidden)]
+pub fn set_steps_look(state: &mut State, n: usize) {
+    state.browse.set_steps_look(n);
 }
 
 /// Shaders Proto draws with; the host registers them before the first frame.

@@ -29,11 +29,16 @@ use std::sync::Arc;
 
 /// Render-target ids, out of the way of song Lua's (which count up from 1).
 const ID_BASE: u64 = 0x5052_4f54_0000;
-const SCENE: TextureHandle = render_target_texture_handle(ID_BASE);
+/// The scene itself, unblurred: what the bent rim of a pane samples.
+pub const SCENE: TextureHandle = render_target_texture_handle(ID_BASE);
 const HALF: TextureHandle = render_target_texture_handle(ID_BASE + 1);
 const BLUR_X: TextureHandle = render_target_texture_handle(ID_BASE + 2);
 /// The blurred scene, covering the whole canvas; what glass samples.
 pub const OUTPUT: TextureHandle = render_target_texture_handle(ID_BASE + 3);
+
+/// The finished screen, while a whole-screen effect draws it
+/// ([`push_frame`]).
+pub const FRAME: TextureHandle = render_target_texture_handle(ID_BASE + 4);
 
 /// Rows of the blur targets: a texel is 4 canvas pixels (about 9 screen
 /// pixels at 1080p). Plenty for a blur this wide, which has no fine detail.
@@ -162,6 +167,14 @@ pub fn push_targets(out: &mut Vec<RenderTarget>, scene: Vec<Actor>, w: f32, h: f
         h,
         taps.iter().map(|&(o, weight)| cover(BLUR_X, size, [0.0, o * dv, 1.0, 1.0 + o * dv], w, h, Some(weight))),
     ));
+}
+
+/// Append the pass that draws `screen` into [`FRAME`] at the window's own
+/// resolution. After [`push_targets`], whose output its glass samples.
+pub fn push_frame(out: &mut Vec<RenderTarget>, screen: Vec<Actor>, w: f32, h: f32) {
+    let [sx, sy] = crate::design::device_scale();
+    let size = [(w * sx).round().max(1.0) as u32, (h * sy).round().max(1.0) as u32];
+    out.push(target(FRAME, size, w, h, screen));
 }
 
 /// The blurred scene drawn over the whole `w` x `h` canvas, for inspecting

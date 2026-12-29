@@ -67,6 +67,36 @@ fn gauss(x: f32) -> f32 {
     return exp(-x * x);
 }
 
+// Light falling off as from a real lamp: bright close in, with a long tail.
+fn lorentz(x: f32, w: f32) -> f32 {
+    return w * w / (w * w + x * x);
+}
+
+fn screen_add(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    return a + b * (vec3<f32>(1.0) - min(a, vec3<f32>(1.0)));
+}
+
+// The textures, clamped to their edges whatever their sampler does.
+fn tap0(uv: vec2<f32>) -> vec3<f32> {
+    return textureSampleLevel(tex0, samp0, clamp(uv, vec2<f32>(0.003), vec2<f32>(0.997)), 0.0).rgb;
+}
+fn tap1(uv: vec2<f32>) -> vec3<f32> {
+    return textureSampleLevel(tex1, samp1, clamp(uv, vec2<f32>(0.003), vec2<f32>(0.997)), 0.0).rgb;
+}
+
+// Light gathered by moving water; `p` in canvas pixels.
+fn caustic(p: vec2<f32>, time: f32) -> f32 {
+    var k = p * 0.036;
+    var a = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let n = f32(i);
+        k += vec2<f32>(sin(k.y * 1.35 + time * 0.35 + n * 1.7), cos(k.x * 1.2 - time * 0.28 + n * 2.3)) * 0.62;
+        a += 0.07 / (0.07 + abs(sin(k.x * 0.9 + k.y * 0.8 + n)));
+    }
+    a *= 0.25;
+    return smoothstep(0.16, 0.62, a) * 1.5 + smoothstep(0.45, 0.9, a);
+}
+
 fn shade(f: Frag) -> vec4<f32> {
     let w = params.p[0].x;
     let h = params.p[0].y;
@@ -128,6 +158,15 @@ fn shade(f: Frag) -> vec4<f32> {
         col += vec3<f32>(1.0) * gauss((xs - c) / (reach * 0.85)) * (1.0 - v) * k * 0.12;
         col += vec3<f32>(0.09) * (1.0 - smoothstep(0.44, 0.5, v));
         col += vec3<f32>(0.14) * gauss((xs - m1.x) / 48.0) * (1.0 - smoothstep(0.0, 0.55, v));
+        // Oil film over the choice, its colours set by the viewing angle.
+        let film = m1.y * s;
+        let fu = (xs - c) / (reach * 2.0);
+        let ph = fu * 0.95 + v * 0.28 + tilt.x * 0.75 + tilt.y * 0.4;
+        let spectrum = 0.5 + 0.5 * cos(6.2831853 * (ph + vec3<f32>(0.0, 0.33, 0.67)));
+        let lum = dot(col, vec3<f32>(0.3, 0.6, 0.1));
+        col = mix(col, mix(col, vec3<f32>(lum), 0.4) * (0.6 + 0.85 * spectrum), film);
+        let hot = vec2<f32>((fu - tilt.x * 0.45) / 0.16, (v - 0.3 - tilt.y * 0.2) / 0.6);
+        col += vec3<f32>(0.35) * film * exp(-dot(hot, hot));
         let x2 = xs - skew * (h - p.y) / h;
         let lead = c - reach;
         col = mix(col, vec3<f32>(1.0), band(x2, lead + 6.0, 3.5, px) * 0.8 * k);
@@ -203,6 +242,60 @@ fn shade(f: Frag) -> vec4<f32> {
         a = cov * mix(0.7, 1.0, fm);
         col += vec3<f32>(0.7) * gauss((xs - m0.x) / 3.0) * m0.z * fm;
         glow = sc * exp(-dout / 3.5) * m0.y * fm * outside;
+    } else if material == 9 {
+        // A pane of thick glass. tex0 is the blurred scene, tex1 the scene;
+        // m0 = (rim depth, bend, water light, how much shows through),
+        // m1 = the pane's corners in the textures, ca = tint,
+        // cb = (edge light, lift), m2 = water light colour.
+        let depth = m0.x;
+        let half = vec2<f32>(w, h) * 0.5;
+        let round = max(lean, depth);
+        let c = p - half;
+        let q = abs(c) - half + vec2<f32>(round);
+        let m = max(q, vec2<f32>(0.0));
+        var n = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
+        if m.x + m.y > 0.0 {
+            n = m / length(m);
+        }
+        n *= sign(c);
+        // 0 on the flat of the pane, 1 at its edge.
+        let t = clamp(1.0 + sd_round(p, w, h, round) / depth, 0.0, 1.0);
+        let b = (1.0 - sqrt(max(1.0 - t * t, 0.0))) * m0.y;
+        let per = (m1.zw - m1.xy) / vec2<f32>(w, h);
+        let uv = m1.xy + p * per;
+        let bent = vec3<f32>(tap1(uv + n * b * 0.72 * per).r, tap1(uv + n * b * per).g, tap1(uv + n * b * 1.32 * per).b);
+        col = mix(tap0(uv), bent, smoothstep(0.0, 0.35, t)) * m0.w;
+        col = mix(col, ca.rgb, ca.a * (1.0 - 0.3 * t * t));
+        col = mix(col, vec3<f32>(1.0), (0.045 + 0.04 * cb.a) * (1.0 - v));
+        if m0.z > 0.0 {
+            col = screen_add(col, m2.rgb * caustic(uv / per, time) * exp(-p.y / 67.0) * m0.z * (0.34 + 0.3 * level));
+        }
+        let face = dot(n, vec2<f32>(-0.330, -0.944));
+        let edge = lorentz(d + 0.55, 0.6);
+        col += cb.rgb * (edge * (0.07 + 0.36 * max(face, 0.0) + 0.14 * max(-face, 0.0) + 0.08 * cb.a) + 0.03 * t * t);
+    } else if material == 10 {
+        // Light round the selection, drifting between ca and cb. It only
+        // adds. m0.x = strength.
+        let c = (p - vec2<f32>(w, h) * 0.5) / vec2<f32>(w, h * 1.4);
+        let s = atan2(c.y, c.x);
+        let tone = mix(ca.rgb, cb.rgb, 0.5 + 0.5 * sin(s + time * 0.42));
+        let amp = 0.62 + 0.38 * sin(s * 2.0 - time * 0.31);
+        let spread = select(2.2, 5.8 + 4.0 * level, d > 0.0);
+        let near = lorentz(d, spread) * exp(-abs(d) / 60.0) * select(0.5, 1.15, d > 0.0);
+        a = 0.0;
+        glow = tone * m0.x * (near * amp * (0.7 + 0.5 * level) + 0.5 * lorentz(d, 0.55));
+    } else if material == 11 {
+        // Starting a song: tex0 is the whole screen, and one lens wave
+        // leaves m0.xy and takes it away. m0.z = 0-1 through, m0.w = bend.
+        let from_start = p - m0.xy;
+        let front = length(from_start) - m0.z * 1060.0;
+        let push = normalize(from_start + vec2<f32>(1e-3)) * exp(-front * front / 1780.0) * m0.w
+            * cos(clamp(front / 42.0, -1.6, 1.6)) * (1.0 - 0.5 * m0.z);
+        let size = vec2<f32>(w, h);
+        col = vec3<f32>(tap0((p - push * 0.92) / size).r, tap0((p - push) / size).g, tap0((p - push * 1.08) / size).b);
+        col = mix(col, cb.rgb, 1.0 - smoothstep(-276.0, 18.0, front));
+        col += ca.rgb * lorentz(front, 7.0) * exp(-abs(front) / 98.0) * (1.0 - m0.z) * 0.6;
+        a = 1.0;
     }
 
     // Glows reach nothing before the quad's edge.

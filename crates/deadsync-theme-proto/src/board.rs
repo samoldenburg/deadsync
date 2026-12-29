@@ -27,9 +27,9 @@ pub const ROWS: usize = 5;
 const TAB_W: f32 = 34.0;
 const TAB_H: f32 = 20.0;
 /// Header band holding the brand and the tabs.
-const HEADER: f32 = 34.0;
+const HEADER: f32 = 31.0;
 /// Space below the last row.
-const FOOT: f32 = 8.0;
+const FOOT: f32 = 6.0;
 /// A row's height, and the extra room a jump in rank opens above a row.
 const ROW_H: f32 = 15.0;
 const JUMP_H: f32 = 9.0;
@@ -585,13 +585,16 @@ fn board(
     a: f32,
 ) {
     let layout = row_layout(entries, area.h);
+    // With little height the ranks alone show a jump.
+    let jumps = layout.iter().filter(|(_, skip)| skip.is_some()).count() as f32;
+    let roomy = layout.len() as f32 * ROW_H + jumps * JUMP_H <= area.h;
     for (n, (entry, (cy, skip))) in entries.iter().zip(layout).enumerate() {
         let arrive = motion.rows[n].pos;
         let ra = a * arrive.clamp(0.0, 1.0);
         let x = area.x + (1.0 - arrive) * 14.0;
         let y = area.y + cy;
         let w = area.w;
-        if let Some(skip) = skip {
+        if let Some(skip) = skip.filter(|_| roomy) {
             jump(actors, x, y - ROW_H * 0.5 - JUMP_H * 0.5 + 0.5, w, skip, ra);
         }
         let mark = if entry.is_self {

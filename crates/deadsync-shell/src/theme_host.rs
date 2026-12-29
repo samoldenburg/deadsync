@@ -57,10 +57,10 @@ const TEXT_LAYOUT_CACHE_LIMIT: usize = 1_024;
 /// Menu frames are clamped to this step; gameplay takes wall-clock time as `App` does.
 const MAX_MENU_FRAME_SECONDS: f32 = 0.1;
 /// Upload time per menu frame for Simply Love assets loading in the background.
-const ASSET_UPLOAD_BUDGET: Duration = Duration::from_millis(4);
+const ASSET_UPLOAD_BUDGET: Duration = Duration::from_millis(2);
 /// How long a menu frame may wait for glyphs its text needs from the glyph
 /// cache's worker. Glyphs not ready by then appear a frame or two later.
-const GLYPH_WAIT: Duration = Duration::from_millis(3);
+const GLYPH_WAIT: Duration = Duration::from_millis(1);
 /// Set this environment variable (to anything but `0`) to log startup phases
 /// and, once a second during gameplay, frame timing against the song and
 /// audio clocks. Lines are logged as warnings so the default log level shows them.
@@ -164,12 +164,24 @@ const THUMB_SLOTS: usize = 48;
 const THUMB_BOX: (u32, u32) = (576, 224);
 
 /// A decoded row thumbnail and the image it was made from.
-type Thumb = (PathBuf, deadlib_image::RgbaImage);
+/// Row art at [`THUMB_BOX`]'s size, and the size it should be seen at.
+type Thumb = (PathBuf, deadlib_image::RgbaImage, (u32, u32));
 
 /// Scene art alternates between two textures so a theme can crossfade.
 const BACKDROP_KEYS: [&str; 2] = ["host/backdrop/0", "host/backdrop/1"];
 /// The frosted-glass copy of the scene art, in the same slot as its backdrop.
 const GLASS_KEYS: [&str; 2] = ["host/backdrop-glass/0", "host/backdrop-glass/1"];
+/// The selection's banner alternates between two textures as well.
+const BANNER_KEYS: [&str; 2] = ["host/banner/0", "host/banner/1"];
+
+/// A decoded banner for the numbered `ShowMedia` request, and how long its
+/// worker took over it.
+type BannerLoaded = (u64, Option<deadlib_image::RgbaImage>, Duration);
+
+/// Thumbnails stop uploading for this frame once they have taken this long.
+const THUMB_UPLOAD_BUDGET: Duration = Duration::from_micros(1000);
+/// Under [`TRACE_ENV`], a menu frame longer than this is logged by phase.
+const HITCH: Duration = Duration::from_millis(8);
 
 /// Scene art ready to upload: softened and glass copies, and its accent.
 struct SceneArt {
@@ -587,7 +599,11 @@ fn run_theme<T: HostedTheme>(
         backdrop_request: 0,
         backdrop_slot: 0,
         thumb_channel: channel(),
+        banner_channel: channel(),
+        banner_slot: 0,
+        hitch: HitchTrace::default(),
         thumb_next: 0,
+            thumbs_made: 0,
         field_skin: FieldSkinService::default(),
         notes_channel: channel(),
         window: None,
@@ -646,7 +662,12 @@ struct Host<T: HostedTheme> {
     backdrop_request: u64,
     backdrop_slot: usize,
     thumb_channel: (Sender<Thumb>, Receiver<Thumb>),
+    banner_channel: (Sender<BannerLoaded>, Receiver<BannerLoaded>),
+    banner_slot: usize,
+    hitch: HitchTrace,
     thumb_next: usize,
+    /// Row-art textures that exist so far; see `reserve_thumb`.
+    thumbs_made: usize,
     /// The chart preview's noteskin, loading or resident.
     field_skin: FieldSkinService,
     /// Chart notes loaded for the theme's preview, by chart hash.
@@ -873,16 +894,26 @@ impl<T: HostedTheme> Host<T> {
             ),
             HostRequest::StopMusic => self.audio.stop_music(),
             HostRequest::ShowMedia { banner, background } => {
-                let Some(backend) = self.backend.as_mut() else {
-                    return;
-                };
-                let banner = self.media.set_banner(&mut self.assets, backend, banner, None);
-                self.notify(HostEvent::Media { banner }, event_loop);
-
-                // Decoding and blurring a full-size background takes long
-                // enough to hitch a frame, so it happens off-thread.
+                // Decoding a banner, and decoding and blurring a full-size
+                // background, take long enough to hitch a frame, so both
+                // happen off-thread. The banner has a thread of its own: it
+                // is ready well before the backdrop.
                 self.backdrop_request += 1;
                 let request = self.backdrop_request;
+                match banner {
+                    Some(path) => {
+                        let tx = self.banner_channel.0.clone();
+                        let options = crate::dynamic_media::banner_cache_options();
+                        std::thread::spawn(move || {
+                            let started = Instant::now();
+                            let image = deadsync_assets::media_cache::load_banner_source_rgba(&path, options)
+                                .inspect_err(|e| warn!("Theme host: banner '{}': {e}", path.display()))
+                                .ok();
+                            let _ = tx.send((request, image, started.elapsed()));
+                        });
+                    }
+                    None => self.notify(HostEvent::Media { banner: None }, event_loop),
+                }
                 let tx = self.backdrop_tx.clone();
                 match background {
                     Some(path) => {
@@ -900,7 +931,7 @@ impl<T: HostedTheme> Host<T> {
                 std::thread::spawn(move || {
                     for path in paths {
                         if let Some(image) = proto::frost::thumbnail(&path, THUMB_BOX)
-                            && tx.send((path, image)).is_err()
+                            && tx.send((path, proto::frost::stretched(&image, THUMB_BOX), image.dimensions())).is_err()
                         {
                             return;
                         }
@@ -1046,10 +1077,34 @@ impl<T: HostedTheme> Host<T> {
         }
     }
 
+    fn poll_banner(&mut self, event_loop: &ActiveEventLoop) {
+        while let Ok((request, image, took)) = self.banner_channel.1.try_recv() {
+            // The selection has moved on; its own banner is on the way.
+            if request != self.backdrop_request {
+                continue;
+            }
+            if trace_enabled() {
+                warn!("Theme host: banner decoded off-thread in {:.1} ms", took.as_secs_f64() * 1e3);
+            }
+            let banner = image.zip(self.backend.as_mut()).and_then(|(image, backend)| {
+                self.banner_slot ^= 1;
+                let key = BANNER_KEYS[self.banner_slot];
+                self.assets
+                    .update_texture_for_key(backend, key, &image)
+                    .inspect_err(|e| error!("Failed to upload banner: {e}"))
+                    .ok()
+                    .map(|()| Arc::from(key))
+            });
+            self.notify(HostEvent::Media { banner }, event_loop);
+        }
+    }
+
     fn poll_thumbs(&mut self, event_loop: &ActiveEventLoop) {
-        // A few uploads per frame keeps a burst of arrivals from hitching.
-        for _ in 0..4 {
-            let Ok((path, image)) = self.thumb_channel.1.try_recv() else {
+        // A time limit per frame keeps a burst of arrivals from hitching.
+        let started = Instant::now();
+        while started.elapsed() < THUMB_UPLOAD_BUDGET {
+            let Ok((path, image, size)) = self.thumb_channel.1.try_recv() else {
+                self.reserve_thumb();
                 return;
             };
             let Some(backend) = self.backend.as_mut() else {
@@ -1058,8 +1113,24 @@ impl<T: HostedTheme> Host<T> {
             let key = format!("host/thumb/{}", self.thumb_next);
             self.thumb_next = (self.thumb_next + 1) % THUMB_SLOTS;
             if self.assets.update_texture_for_key(backend, &key, &image).is_ok() {
-                let size = image.dimensions();
                 self.notify(HostEvent::RowArt { path, key: Arc::from(key), size }, event_loop);
+            }
+        }
+    }
+
+    /// Make one row-art texture ahead of need, in an idle frame. All are the
+    /// same size, so art arriving mid-scroll only fills one: replacing a
+    /// texture outright can stall the driver for tens of milliseconds.
+    fn reserve_thumb(&mut self) {
+        let Some(backend) = self.backend.as_mut().filter(|_| self.thumbs_made < THUMB_SLOTS) else {
+            return;
+        };
+        let key = format!("host/thumb/{}", self.thumbs_made);
+        self.thumbs_made += 1;
+        if !self.assets.has_uploaded_texture_key(&key) {
+            let blank = deadlib_image::RgbaImage::new(THUMB_BOX.0, THUMB_BOX.1);
+            if let Err(e) = self.assets.update_texture_for_key(backend, &key, &blank) {
+                warn!("Theme host: row art texture: {e}");
             }
         }
     }
@@ -1210,9 +1281,15 @@ impl<T: HostedTheme> Host<T> {
         let elapsed = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
         self.poll_scan(event_loop);
+        self.hitch.begin(now);
         self.poll_backdrop(event_loop);
+        self.hitch.mark("backdrop");
+        self.poll_banner(event_loop);
+        self.hitch.mark("banner");
         self.poll_thumbs(event_loop);
+        self.hitch.mark("thumbs");
         self.poll_field(event_loop);
+        self.hitch.mark("noteskin+notes");
         self.poll_uploads(now, event_loop);
         if self.gameplay.is_none()
             && let (Some(loader), Some(backend)) = (&mut self.simply_love, &mut self.backend)
@@ -1227,6 +1304,7 @@ impl<T: HostedTheme> Host<T> {
             self.dispatch(events, event_loop);
         }
         let polled = Instant::now();
+        self.hitch.mark("assets+input");
         // Gameplay takes wall-clock time like `App` (its song position comes
         // from the audio clock regardless); menus keep a bounded step.
         let dt = if self.gameplay.is_some() {
@@ -1251,13 +1329,18 @@ impl<T: HostedTheme> Host<T> {
                 .map(|clock| (clock.music_nanos as f64 * 1e-9) as f32);
             T::music_time(&mut self.state, music);
             let effect = T::update(&mut self.state, self.screen, dt);
+            self.hitch.mark("update");
             self.apply(effect, event_loop);
+            self.hitch.mark("requests");
             let updated = Instant::now();
             self.menu_timing.pre[0] += polled.duration_since(now).as_secs_f64();
             self.menu_timing.pre[1] += updated.duration_since(polled).as_secs_f64();
         }
         if !self.shell.should_skip_compose_and_draw() {
             self.draw(now, event_loop);
+        }
+        if self.gameplay.is_none() {
+            self.hitch.end();
         }
         if !self.first_frame_drawn {
             self.first_frame_drawn = true;
@@ -1332,14 +1415,19 @@ impl<T: HostedTheme> Host<T> {
         self.render_targets.clear();
         T::push_render_targets(&self.state, self.screen, &mut self.render_targets);
         let t_glyphs = Instant::now();
+        self.hitch.mark("actors");
         if let (Some(glyphs), Some(backend)) = (&mut self.glyphs, &mut self.backend) {
             glyphs.request_actors(&self.assets, &self.actors);
+            for target in &self.render_targets {
+                glyphs.request_actors(&self.assets, &target.children);
+            }
             glyphs.pump(&mut self.assets, backend, GLYPH_WAIT);
             if glyphs.busy() {
                 self.request_redraw("glyph cache");
             }
         }
         let t_compose = Instant::now();
+        self.hitch.mark("glyphs");
         self.text_cache.begin_frame_stats(false);
         self.scratch.begin_frame_stats(false);
         // With no targets this is exactly the single-pass screen build.
@@ -1356,6 +1444,7 @@ impl<T: HostedTheme> Host<T> {
             None,
         );
         let t_draw = Instant::now();
+        self.hitch.mark("passes");
         if let Some(backend) = &mut self.backend
             && let Err(e) = backend.draw(&frame, self.assets.textures(), back_pressure)
         {
@@ -1363,9 +1452,63 @@ impl<T: HostedTheme> Host<T> {
             event_loop.exit();
         }
         let t_end = Instant::now();
+        self.hitch.mark("draw");
         let vertices = frame.mesh_vertices.len() + frame.render_targets.iter().map(|t| t.mesh_vertices.len()).sum::<usize>();
         self.menu_timing.note([t_build, t_glyphs, t_compose, t_draw, t_end], vertices);
         self.scratch.recycle_frame(&mut frame);
+    }
+}
+
+/// Under [`TRACE_ENV`], names the phases of any menu frame slower than
+/// [`HITCH`], including time spent outside the frame since the last one.
+#[derive(Default)]
+struct HitchTrace {
+    last_end: Option<Instant>,
+    at: Option<Instant>,
+    total: Duration,
+    phases: Vec<(&'static str, Duration)>,
+}
+
+impl HitchTrace {
+    fn begin(&mut self, now: Instant) {
+        if !trace_enabled() {
+            return;
+        }
+        self.phases.clear();
+        self.total = Duration::ZERO;
+        if let Some(end) = self.last_end {
+            self.push("between frames", now.saturating_duration_since(end));
+        }
+        self.at = Some(now);
+    }
+
+    fn push(&mut self, name: &'static str, took: Duration) {
+        self.total += took;
+        self.phases.push((name, took));
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        if let Some(at) = self.at {
+            let now = Instant::now();
+            self.push(name, now - at);
+            self.at = Some(now);
+        }
+    }
+
+    fn end(&mut self) {
+        self.mark("rest");
+        self.last_end = self.at;
+        if self.total < HITCH {
+            return;
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let parts: Vec<String> = self
+            .phases
+            .iter()
+            .filter(|(_, took)| ms(*took) >= 0.5)
+            .map(|(name, took)| format!("{name} {:.1}", ms(*took)))
+            .collect();
+        warn!("Theme host: slow frame {:.1} ms: {}", ms(self.total), parts.join(", "));
     }
 }
 

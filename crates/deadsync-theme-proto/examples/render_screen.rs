@@ -186,6 +186,7 @@ fn main() -> Result<()> {
             "--settle" => browse.settle = value.parse()?,
             "--click" => browse.click = Some(point(&value)?),
             "--board-fixture" => browse.board_fixture = Some(value),
+            "--steps-look" => browse.steps_look = value.parse()?,
             "--preview-time" => browse.preview_time = Some(value.parse()?),
             "--noteskin" => browse.noteskin = Some(value),
             "--speed" => browse.speed = Some(value.parse()?),
@@ -377,6 +378,9 @@ fn main() -> Result<()> {
     let mut glyphs = deadlib_assets::glyph_cache::GlyphCache::new(proto::glyph_cache_config());
     let started = std::time::Instant::now();
     glyphs.request_actors(assets, &actors);
+    for target in &targets {
+        glyphs.request_actors(assets, &target.children);
+    }
     // `PROTO_PREWARM=1`: also prewarm the scanned library's characters as the
     // host does after a scan, and report the slowest pump (render thread).
     if std::env::var_os("PROTO_PREWARM").is_some() {
@@ -476,6 +480,7 @@ struct BrowseOptions {
     /// Seconds the screen runs before any input, so motion after a press
     /// can be seen apart from the screen arriving.
     settle: f32,
+    steps_look: usize,
     /// Where the preview's music is heard, seconds past its sample start.
     preview_time: Option<f32>,
     noteskin: Option<String>,
@@ -648,6 +653,7 @@ fn run_browse(host: &mut Host, state: &mut proto::State, options: &BrowseOptions
         field.mini_percent = mini;
     }
     field.reverse |= options.reverse;
+    proto::set_steps_look(state, options.steps_look);
     let effect = proto::enter(state, screen);
     proto::set_field_options(state, field);
     let effect = match effect {

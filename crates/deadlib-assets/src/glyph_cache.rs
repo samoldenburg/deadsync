@@ -35,8 +35,10 @@ const PAGE_SIZE: u32 = 512;
 /// Transparent texels around every glyph so bilinear sampling never bleeds;
 /// more when pages are mipmapped ([`GlyphCacheConfig::mip_levels`]).
 const PAD: u32 = 1;
-/// At most this many page uploads per [`GlyphCache::pump`].
-const MAX_PAGE_UPLOADS_PER_PUMP: usize = 2;
+/// A page upload (with its mip chain) costs a good part of a millisecond, so
+/// there is one per [`GlyphCache::pump`] at most, this far apart. Glyphs that
+/// land on the page meanwhile share the next one.
+const UPLOAD_SPACING: Duration = Duration::from_millis(8);
 /// Time per [`GlyphCache::pump`] spent packing prewarmed glyphs.
 const PREWARM_PACK_BUDGET: Duration = Duration::from_micros(500);
 /// A page holding only prewarmed glyphs is uploaded at most this often.
@@ -202,10 +204,17 @@ pub struct GlyphCache {
     by_name: FxHashMap<&'static str, u16>,
     key_prefix: String,
     shared: Arc<Shared>,
-    results: Receiver<Raster>,
+    /// Glyphs text on screen needs, apart from the prewarmed ones so they
+    /// never queue behind them.
+    urgent_results: Receiver<Raster>,
+    prewarm_results: Receiver<Raster>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// Requested, packed or known to be unavailable: never asked for again.
     known: FxHashSet<Job>,
+    /// The part of `known` only asked for as prewarming and not packed yet:
+    /// text that needs one of these asks again, urgently.
+    prewarming: FxHashSet<Job>,
+    last_upload: Option<Instant>,
     /// Requested urgently and not yet back from the worker.
     urgent_outstanding: usize,
     /// Characters to prewarm each font with once it is first used.
@@ -227,13 +236,14 @@ impl GlyphCache {
             queues: Mutex::new(Queues::default()),
             ready: Condvar::new(),
         });
-        let (tx, results) = channel();
+        let (urgent_tx, urgent_results) = channel();
+        let (prewarm_tx, prewarm_results) = channel();
         let worker_shared = Arc::clone(&shared);
         let faces = config.faces.clone();
         let fonts = config.fonts.clone();
         let worker = std::thread::Builder::new()
             .name("glyph-cache".into())
-            .spawn(move || run_worker(&worker_shared, &faces, &fonts, &tx))
+            .spawn(move || run_worker(&worker_shared, &faces, &fonts, &urgent_tx, &prewarm_tx))
             .map_err(|e| warn!("Glyph cache worker failed to start: {e}"))
             .ok();
         let by_name = config
@@ -250,9 +260,12 @@ impl GlyphCache {
             by_name,
             key_prefix: config.key_prefix,
             shared,
-            results,
+            urgent_results,
+            prewarm_results,
             worker,
             known: FxHashSet::default(),
+            prewarming: FxHashSet::default(),
+            last_upload: None,
             urgent_outstanding: 0,
             prewarm_chars: Vec::new(),
             pages: Vec::new(),
@@ -309,7 +322,8 @@ impl GlyphCache {
                 continue;
             }
             let job = Job { font: index, ch };
-            if self.known.insert(job) {
+            // `|`, not `||`: a prewarmed glyph is promoted once, by leaving the set.
+            if self.known.insert(job) | self.prewarming.remove(&job) {
                 jobs.push(job);
             }
         }
@@ -359,30 +373,29 @@ impl GlyphCache {
     /// requested by [`Self::request_text`] so new text rarely shows a gap;
     /// prewarmed glyphs never wait. Returns whether any font changed.
     pub fn pump<T>(&mut self, assets: &mut AssetManager<T>, backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>, wait: Duration) -> bool {
-        let start = Instant::now();
-        let deadline = start + wait;
-        loop {
-            // Prewarmed glyphs are packed a slice of time per frame.
-            if self.urgent_outstanding == 0 && start.elapsed() >= PREWARM_PACK_BUDGET {
+        let deadline = Instant::now() + wait;
+        while self.urgent_outstanding > 0 && self.worker.is_some() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.urgent_results.recv_timeout(left) {
+                Ok(raster) => self.place(raster),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => self.worker = None,
+            }
+            // Checked after a glyph as well: a full queue is not a reason to
+            // hold up the frame.
+            if left.is_zero() {
                 break;
             }
-            match self.results.try_recv() {
-                Ok(raster) => self.place(raster),
-                Err(_) if self.urgent_outstanding == 0 || self.worker.is_none() => break,
-                Err(_) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    match self.results.recv_timeout(deadline - now) {
-                        Ok(raster) => self.place(raster),
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            self.worker = None;
-                            break;
-                        }
-                    }
-                }
+        }
+        // Prewarmed glyphs are packed a slice of time per frame.
+        let start = Instant::now();
+        while start.elapsed() < PREWARM_PACK_BUDGET {
+            let Ok(raster) = self.prewarm_results.try_recv() else {
+                break;
+            };
+            // Not in the set: text needed it first and it came urgently.
+            if self.prewarming.remove(&raster.job) {
+                self.place(raster);
             }
         }
         self.upload(assets, backend)
@@ -400,6 +413,7 @@ impl GlyphCache {
         for &ch in &self.prewarm_chars {
             let job = Job { font: index, ch };
             if !bitmap.glyph_map.contains_key(&ch) && self.known.insert(job) {
+                self.prewarming.insert(job);
                 jobs.push(job);
             }
         }
@@ -475,23 +489,27 @@ impl GlyphCache {
 
     fn upload<T>(&mut self, assets: &mut AssetManager<T>, backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>) -> bool {
         let now = Instant::now();
-        let mut due: Vec<usize> = (0..self.pages.len())
+        if self.last_upload.is_some_and(|t| now - t < UPLOAD_SPACING) {
+            return false;
+        }
+        let due = (0..self.pages.len())
             .filter(|&i| {
                 let page = &self.pages[i];
                 !page.waiting.is_empty()
                     && (page.urgent
                         || page.dirty_since.is_some_and(|t| now - t >= PREWARM_UPLOAD_INTERVAL))
             })
-            .collect();
-        due.sort_by_key(|&i| !self.pages[i].urgent);
-        let urgent = due.iter().filter(|&&i| self.pages[i].urgent).count();
-        due.truncate(urgent.clamp(1, MAX_PAGE_UPLOADS_PER_PUMP));
+            // Urgent pages first, then whichever has waited longest.
+            .min_by_key(|&i| (!self.pages[i].urgent, self.pages[i].dirty_since));
+        if due.is_some() {
+            self.last_upload = Some(now);
+        }
         let mut glyphs = Vec::new();
-        for i in due {
+        if let Some(i) = due {
             let page = &mut self.pages[i];
             if let Err(e) = assets.update_texture_for_key(backend, &page.key, &page.image) {
                 warn!("Failed to upload glyph cache page '{}': {e}", page.key);
-                continue;
+                return false;
             }
             page.urgent = false;
             page.dirty_since = None;
@@ -563,7 +581,7 @@ fn load_face(face: &GlyphFace) -> Option<FontRef<'static>> {
     Some(font)
 }
 
-fn run_worker(shared: &Shared, faces: &[GlyphFace], fonts: &[GlyphCacheFont], tx: &Sender<Raster>) {
+fn run_worker(shared: &Shared, faces: &[GlyphFace], fonts: &[GlyphCacheFont], urgent_tx: &Sender<Raster>, prewarm_tx: &Sender<Raster>) {
     let mut loaded: Vec<Option<Option<FontRef<'static>>>> = vec![None; faces.len()];
     // Read the primary faces now, off the render thread, so the first text
     // that needs them does not wait on the disk. Fallback faces load lazily.
@@ -604,6 +622,7 @@ fn run_worker(shared: &Shared, faces: &[GlyphFace], fonts: &[GlyphCacheFont], tx
                 break;
             }
         }
+        let tx = if urgent { urgent_tx } else { prewarm_tx };
         if tx.send(Raster { job, urgent, shape }).is_err() {
             return;
         }

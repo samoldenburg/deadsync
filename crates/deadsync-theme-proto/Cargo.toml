@@ -6,7 +6,6 @@ license = "GPL-3.0"
 
 [dependencies]
 deadlib-assets = { path = "../deadlib-assets" }
-deadlib-audio-decode = { path = "../deadlib-audio-decode" }
 deadlib-present = { path = "../deadlib-present" }
 deadlib-render-core = { path = "../deadlib-render-core" }
 deadsync-assets = { path = "../deadsync-assets" }
@@ -25,6 +24,8 @@ deadlib-image = { path = "../deadlib-image" }
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-log = { path = "../deadlib-log" }
 deadlib-math = { path = "../deadlib-math" }
+# Foot placement and technique, as ArrowCloud's chart pages use (MPL-2.0).
+libparity = { git = "https://github.com/quvide/libparity", tag = "v0.2.0" }
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]
