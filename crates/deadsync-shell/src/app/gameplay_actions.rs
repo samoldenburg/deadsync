@@ -7,6 +7,7 @@ use deadsync_online::gameplay_lobby::{GAMEPLAY_SCREEN_NAME, GameplayLobbyAction}
 use deadsync_online::lobbies;
 use deadsync_song_lua::gameplay_session::SongLuaGameplayEffect;
 use deadsync_theme::app_requests::gameplay_exit_screen;
+use deadsync_theme::views::GameplayLivePresentation;
 use deadlib_log::warn;
 use deadlib_window::event_loop::ActiveEventLoop;
 
@@ -37,6 +38,10 @@ impl App {
             &mut self.state.screens.gameplay_score_cursor,
             &mut self.state.screens.gameplay_telemetry,
         );
+        self.showdown.observe(&gameplay.stage.gameplay);
+        if let Some(board) = self.showdown.board() {
+            gameplay.presentation.sync_showdown(board, delta_time);
+        }
         if lobby_only {
             retain_lobby_effects(&mut effects);
         }

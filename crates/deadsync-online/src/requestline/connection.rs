@@ -306,7 +306,7 @@ fn keep_offline(command: Command, session: &mut Session) {
 }
 
 /// The host and port a `ws://` or `wss://` URL names.
-fn host_port(url: &str) -> io::Result<(&str, u16)> {
+pub(crate) fn host_port(url: &str) -> io::Result<(&str, u16)> {
     let invalid = |what| io::Error::new(ErrorKind::InvalidInput, what);
     let (rest, default_port) = if let Some(rest) = url.strip_prefix("wss://") {
         (rest, 443)

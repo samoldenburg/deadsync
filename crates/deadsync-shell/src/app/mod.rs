@@ -723,6 +723,7 @@ pub struct App {
     heart_rate: crate::heart_rate::Runtime,
     twitch: crate::twitch::Runtime,
     requestline: crate::requestline::Runtime,
+    showdown: crate::showdown::Runtime,
     twitch_chat: Box<crate::mounted_theme::ChatPresentation>,
     twitch_chat_sides: Option<(CurrentScreen, [bool; MAX_PLAYERS])>,
     request_toast: Box<crate::mounted_theme::RequestToastPresentation>,
@@ -1082,6 +1083,7 @@ impl App {
             heart_rate: crate::heart_rate::Runtime::default(),
             twitch: crate::twitch::Runtime::default(),
             requestline: crate::requestline::Runtime::default(),
+            showdown: crate::showdown::Runtime::new(&dirs),
             twitch_chat,
             twitch_chat_sides: None,
             request_toast,
@@ -1403,6 +1405,7 @@ impl ApplicationHandler<UserEvent> for App {
         config::runtime::flush_pending_saves();
         // The worker closes its socket so the page sees the game leave now.
         self.requestline.shutdown();
+        self.showdown.shutdown();
         if let Some(backend) = &mut self.backend {
             self.dynamic_media
                 .destroy_assets(&mut self.asset_manager, backend);

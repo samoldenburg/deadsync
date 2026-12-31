@@ -258,6 +258,11 @@ pub fn runtime_profile_for_side(side: PlayerSide) -> Profile {
     runtime_lock_profiles()[player_side_index(side)].clone()
 }
 
+#[must_use]
+pub fn runtime_display_name_for_side(side: PlayerSide) -> String {
+    runtime_lock_profiles()[player_side_index(side)].display_name.clone()
+}
+
 pub fn with_runtime_heart_rate_device_ids<R>(
     read: impl FnOnce([Option<&str>; PLAYER_SLOTS]) -> R,
 ) -> R {

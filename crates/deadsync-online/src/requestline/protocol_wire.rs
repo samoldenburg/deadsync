@@ -11,7 +11,7 @@ pub(super) const PROTOCOL: u32 = 1;
 
 /// The ticket call's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Ticket {
+pub(crate) struct Ticket {
     pub ticket: String,
     pub web_socket_url: String,
     pub page_name: Option<String>,
@@ -23,7 +23,7 @@ json_decode_struct!(impl<'a> Ticket, "Ticket", {
     page_name: default => "pageName",
 });
 
-pub(super) fn decode_ticket(body: &str) -> Result<Ticket, json::DecodeError> {
+pub(crate) fn decode_ticket(body: &str) -> Result<Ticket, json::DecodeError> {
     json::decode_str(body)
 }
 

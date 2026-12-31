@@ -617,8 +617,12 @@ impl App {
                 CurrentScreen::Evaluation | CurrentScreen::EvaluationSummary
             );
             self.requestline.song_ended(!played);
+            self.showdown.song_ended(!played);
         }
         self.commit_screen_change(target);
+        if target == CurrentScreen::SelectMusic {
+            self.showdown.sync_players();
+        }
         if target != CurrentScreen::Gameplay {
             self.state.gameplay_offset_save_prompt = None;
         }

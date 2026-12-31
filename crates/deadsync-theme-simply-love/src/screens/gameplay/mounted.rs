@@ -104,6 +104,10 @@ impl GameplayLivePresentation<GameplayCoreState> for SimplyLoveGameplay {
     fn sync_heart_rate(&mut self, generation: (u64, u64), view: HeartRateView) {
         self.presentation.sync_heart_rate(generation, view);
     }
+
+    fn sync_showdown(&mut self, board: &deadsync_score::showdown::Board, delta_time: f32) {
+        self.presentation.sync_showdown(board, delta_time);
+    }
 }
 
 impl GameplayScreen<GameplayLobbySession, GameplayHud<Actor>> for SimplyLoveGameplay {

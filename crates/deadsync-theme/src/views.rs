@@ -440,6 +440,9 @@ pub trait GameplayLivePresentation<G> {
     fn sync_smx_sensors(&mut self, _views: [Option<SmxSensorPadView>; MAX_PLAYERS]) {}
 
     fn sync_heart_rate(&mut self, _generation: (u64, u64), _view: HeartRateView) {}
+
+    /// Every gameplay frame of a Showdown match.
+    fn sync_showdown(&mut self, _board: &deadsync_score::showdown::Board, _delta_time: f32) {}
 }
 
 pub const SMX_SENSOR_PANEL_COUNT: usize = 9;

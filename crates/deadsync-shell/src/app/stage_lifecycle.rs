@@ -289,6 +289,10 @@ impl App {
         if !finish.lua_reload && let Some(arena) = self.arena.as_mut() {
             arena.start(&gs);
         }
+        if !finish.lua_reload {
+            let charts = (0..gs.num_players()).map(|player| gs.charts()[player].short_hash.as_str());
+            self.showdown.song_started(charts, song.precise_last_second());
+        }
         if !finish.restart && !finish.lua_reload {
             let side = crate::requestline::requests_side();
             // The requests profile's chart; another player's in versus.

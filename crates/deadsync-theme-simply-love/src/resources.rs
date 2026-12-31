@@ -30,7 +30,17 @@ pub struct EffectAssets {
     pub combo_1000milestone_swoosh: &'static str,
 }
 
-pub const FONT_ASSETS: [FontAssetSpec; 27] = [
+pub const FONT_ASSETS: [FontAssetSpec; 29] = [
+    FontAssetSpec {
+        name: "showdown_small",
+        ini_path: "assets/fonts/showdown/showdown small.ini",
+        fallback_font_name: None,
+    },
+    FontAssetSpec {
+        name: "showdown_big",
+        ini_path: "assets/fonts/showdown/showdown big.ini",
+        fallback_font_name: None,
+    },
     FontAssetSpec {
         name: "wendy",
         ini_path: "assets/fonts/wendy/_wendy small.ini",

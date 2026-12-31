@@ -19,10 +19,11 @@ mod protocol_wire;
 
 use crate::network;
 use crate::smo_search::percent_encode;
+pub(crate) use connection::host_port;
 use connection::{Env, LocalLibrary, Target, TargetError, Timing, Uploader};
 use deadlib_log::warn;
 use deadlib_net::{AgentConfig, HttpAgent};
-use protocol_wire::{Ticket, decode_ticket};
+pub(crate) use protocol_wire::{Ticket, decode_ticket};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, LazyLock};
@@ -183,7 +184,7 @@ fn fetch_ticket(api_key: &str) -> Result<Ticket, TargetError> {
     ticket_from_response(status, &body)
 }
 
-fn socket_url(ticket: &Ticket) -> String {
+pub(crate) fn socket_url(ticket: &Ticket) -> String {
     let separator = if ticket.web_socket_url.contains('?') {
         '&'
     } else {

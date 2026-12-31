@@ -63,6 +63,7 @@ mod runtime;
 mod score_import;
 mod screen_flow;
 mod screenshot;
+mod showdown;
 mod select_flow;
 mod select_music;
 mod session;

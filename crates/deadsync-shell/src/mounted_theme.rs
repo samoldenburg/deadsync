@@ -351,6 +351,12 @@ impl GameplayLivePresentation<GameplayCoreState> for MountedGameplay {
             presenter.sync_heart_rate(generation, view);
         }
     }
+
+    fn sync_showdown(&mut self, board: &deadsync_score::showdown::Board, delta_time: f32) {
+        if let GameplayMount::Custom(presenter) = &mut self.0 {
+            presenter.sync_showdown(board, delta_time);
+        }
+    }
 }
 
 impl PracticeGameplayHud for MountedGameplay {

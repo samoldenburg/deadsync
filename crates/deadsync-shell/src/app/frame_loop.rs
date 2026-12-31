@@ -334,6 +334,7 @@ impl App {
         let frame_policy = self.frame_policy;
         self.twitch.sync(self.frame_config.twitch);
         self.requestline.poll();
+        self.showdown.poll();
         self.update_requestline_alerts(
             frame_policy.requestline,
             maintenance_started.unwrap_or(redraw_started),

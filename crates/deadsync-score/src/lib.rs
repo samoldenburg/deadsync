@@ -29,6 +29,7 @@ pub mod name_entry;
 pub mod radar;
 pub mod select_music;
 pub mod session_summary;
+pub mod showdown;
 pub mod stage_stats;
 pub use column_judgments::*;
 pub use event_progress::*;

@@ -19,6 +19,7 @@ pub mod rip_packs;
 pub mod runtime;
 pub mod score_compat;
 pub mod score_import;
+pub mod showdown;
 pub mod smo_describe;
 pub mod smo_details;
 pub mod smo_search;

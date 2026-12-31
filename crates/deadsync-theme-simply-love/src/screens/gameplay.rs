@@ -11,7 +11,7 @@ use crate::screens::components::gameplay::score_counter::{
 };
 use crate::screens::components::gameplay::{
     FRAME_TEXT_BPM, FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_EDIT_MEASURE_BASE, FRAME_TEXT_GOLF_BASE, FRAME_TEXT_LIFE_BASE,
-    FRAME_TEXT_VERTEX_BUFFERS, gameplay_stats, golf, notefield, step_stats_gifs,
+    FRAME_TEXT_VERTEX_BUFFERS, gameplay_stats, golf, notefield, showdown, step_stats_gifs,
 };
 use crate::screens::components::shared::density::{self, ScrollingDensityHist};
 use crate::screens::components::shared::heart_rate;
@@ -434,6 +434,7 @@ pub struct GameplayPresentation {
     runtime_view: GameplayRuntimeView,
     lobby_hud_visibility: GameplayLobbyHudVisibility,
     step_stats_mode: GameplayStepStatsMode,
+    showdown: showdown::ShowdownHud,
     pub(crate) song_banner_key: Option<Arc<str>>,
     pub(crate) pack_banner_key: Option<Arc<str>>,
     notefield_broken_run_lookup: [BrokenRunLookup; MAX_PLAYERS],
@@ -824,6 +825,7 @@ impl GameplayPresentation {
             lobby_hud_visibility: GameplayLobbyHudVisibility::default(),
             runtime_view,
             step_stats_mode,
+            showdown: showdown::ShowdownHud::default(),
             song_banner_key,
             pack_banner_key,
             notefield_broken_run_lookup,
@@ -1003,6 +1005,10 @@ impl deadsync_theme::views::GameplayLivePresentation<GameplayCoreState> for Game
         self.heart_rate_text.sync(view);
         self.heart_rate_view = view;
         self.heart_rate_generation = generation;
+    }
+
+    fn sync_showdown(&mut self, board: &deadsync_score::showdown::Board, delta_time: f32) {
+        self.showdown.update(board, delta_time);
     }
 }
 

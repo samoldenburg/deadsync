@@ -60,6 +60,13 @@ impl AppDirs {
             .join("default_player_options.ini")
     }
 
+    /// The Showdown stage this machine plays on. Its own file, so it can be
+    /// copied to every cabinet, and because it holds a key.
+    #[must_use]
+    pub fn showdown_path(&self) -> PathBuf {
+        self.data_dir.join("save").join("showdown.ini")
+    }
+
     #[must_use]
     pub fn judgment_palettes_path(&self) -> PathBuf {
         self.data_dir.join("save").join("judgment_palettes.ini")

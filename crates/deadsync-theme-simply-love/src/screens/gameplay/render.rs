@@ -1154,7 +1154,23 @@ pub fn frame_layers<'a>(
                     }
                 }
             }
-            match presentation.step_stats_mode {
+            // In a Showdown match the board takes the place of the statistics.
+            let showdown_layout = showdown::layout(
+                state.num_players(),
+                play_style.is_double() || play_style.is_routine(),
+                playfield_center_x,
+            );
+            let step_stats_mode = if presentation.showdown.active() {
+                presentation.showdown.push(
+                    actors,
+                    showdown_layout,
+                    presentation.judgment_palette(0),
+                );
+                GameplayStepStatsMode::Hidden
+            } else {
+                presentation.step_stats_mode
+            };
+            match step_stats_mode {
                 GameplayStepStatsMode::Hidden => {}
                 GameplayStepStatsMode::Side
                     if centered_single_notefield && !is_wide() =>
