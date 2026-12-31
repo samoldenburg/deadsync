@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
+mod practice;
+
 struct Link {
     commands: Sender<Command>,
     updates: Receiver<Update>,
@@ -27,6 +29,9 @@ pub(crate) struct Runtime {
     entered: [bool; 2],
     song_ms: u32,
     scores: [Option<LiveScore>; 2],
+    song_length_ms: u32,
+    practice: bool,
+    practice_seed: u64,
 }
 
 fn random_id() -> String {
@@ -89,6 +94,7 @@ impl Runtime {
             .as_ref()
             .and_then(|stage| stage.cabinet.clone())
             .unwrap_or_else(|| format!("cab-{}", random_id()));
+        let practice = stage.as_ref().is_some_and(|stage| stage.practice);
         let stage = stage.and_then(|stage| {
             Stage::new(&stage.address, stage.key)
                 .map_err(|error| deadlib_log::warn!("showdown.ini: {error}"))
@@ -103,6 +109,9 @@ impl Runtime {
             entered: [false; 2],
             song_ms: 0,
             scores: [None; 2],
+            song_length_ms: 0,
+            practice,
+            practice_seed: 0,
         }
     }
 
@@ -169,7 +178,9 @@ impl Runtime {
             chart_hash,
             seconds: seconds.max(0.0).ceil() as u32,
         });
-        self.board.start_song((seconds.max(0.0) * 1000.0) as u32);
+        self.song_length_ms = (seconds.max(0.0) * 1000.0) as u32;
+        self.practice_seed = deadlib_random::random_u64();
+        self.board.start_song(self.song_length_ms);
         self.playing = true;
         self.scores = [None; 2];
     }
@@ -188,7 +199,15 @@ impl Runtime {
             let side = deadsync_profile::player_side_index(profile_side(
                 game.runtime_player_side(player),
             ));
-            let score = live_score(game, player, false);
+            let score = if self.practice && game.autoplay_used() {
+                practice::score(
+                    game.display_scored_ex_score_data(player, game.player_blue_window_ms(player)),
+                    song_ms as f32 / self.song_length_ms.max(1) as f32,
+                    self.practice_seed ^ side as u64,
+                )
+            } else {
+                live_score(game, player, false)
+            };
             scores[side] = Some(score);
             self.board.set_local(side, score, song_ms);
         }

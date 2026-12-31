@@ -13,6 +13,8 @@ pub struct Stage {
     /// Tells this cabinet from the stage's others, and names it there. The
     /// machine's name when not set.
     pub cabinet: Option<String>,
+    /// For trying Showdown out: a song on autoplay gets a pretend score.
+    pub practice: bool,
 }
 
 #[must_use]
@@ -32,6 +34,7 @@ fn read(ini: &SimpleIni) -> Option<Stage> {
         address: value("Address")?,
         key: value("Key"),
         cabinet: value("Cabinet").or_else(machine_name),
+        practice: value("Practice").is_some_and(|value| value == "1"),
     })
 }
 
@@ -59,13 +62,14 @@ mod tests {
         assert_eq!(parse(""), None);
         assert_eq!(parse("[Showdown]\nAddress=\nKey=K\n"), None);
         let stage = parse("[Showdown]\nAddress=http://10.0.0.5:8787/salty\n").unwrap();
-        assert_eq!(stage.key, None);
+        assert_eq!((stage.key, stage.practice), (None, false));
         assert_eq!(
-            parse("[Showdown]\nAddress=a/b\nKey= K7 \nCabinet=Left\n"),
+            parse("[Showdown]\nAddress=a/b\nKey= K7 \nCabinet=Left\nPractice=1\n"),
             Some(Stage {
                 address: "a/b".into(),
                 key: Some("K7".into()),
                 cabinet: Some("Left".into()),
+                practice: true,
             })
         );
     }
