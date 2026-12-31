@@ -277,6 +277,20 @@ impl ValueDecode for f32 {
     }
 }
 
+impl ValueDecode for f64 {
+    #[inline]
+    fn decode_value(value: OrderedValue<'_>) -> Result<Self, ValueDecodeError> {
+        match value {
+            OrderedValue::Number(number) => Ok(match number.0 {
+                Representation::Unsigned(n) => n as Self,
+                Representation::Signed(n) => n as Self,
+                Representation::Float(n) => n,
+            }),
+            other => Err(other.invalid_type("f64")),
+        }
+    }
+}
+
 impl<T: ValueDecode> ValueDecode for Option<T> {
     #[inline]
     fn decode_value(value: OrderedValue<'_>) -> Result<Self, ValueDecodeError> {

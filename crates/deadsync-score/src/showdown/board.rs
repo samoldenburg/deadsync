@@ -1,5 +1,5 @@
 //! What the match looks like from this cabinet. Pure: no clock, no network.
-use super::{Frame, LiveScore, Match};
+use super::{Frame, LiveScore, Match, Player};
 use std::cmp::Reverse;
 
 /// What cost a player points.
@@ -57,6 +57,9 @@ pub struct Row {
     /// over second instead, 0 or more.
     pub gap: i32,
     pub points: u32,
+    /// Only while the song waits for everyone to have it loaded: whether this
+    /// player does.
+    pub ready: Option<bool>,
 }
 
 struct Seat {
@@ -133,9 +136,7 @@ impl Board {
         self.state = Some((state.code, state.version));
         let mut old = std::mem::take(&mut self.seats);
         for player in state.players {
-            let local = player
-                .side
-                .filter(|_| player.cab_id.as_deref() == Some(self.cab_id.as_str()));
+            let local = self.local_side(&player);
             let points = state
                 .points
                 .iter()
@@ -156,6 +157,7 @@ impl Board {
                         place: 1,
                         gap: 0,
                         points: 0,
+                        ready: None,
                     },
                     drops: Vec::new(),
                 },
@@ -179,6 +181,22 @@ impl Board {
             seat.started = false;
         }
         self.rank();
+    }
+
+    /// The side a player of the match plays here, if this is their cabinet.
+    #[must_use]
+    pub fn local_side(&self, player: &Player) -> Option<usize> {
+        player.side.filter(|_| player.cab_id.as_deref() == Some(self.cab_id.as_str()))
+    }
+
+    /// The song waits: says for whom. `None` once it goes.
+    pub fn set_waiting(&mut self, state: Option<&Match>) {
+        for seat in &mut self.seats {
+            seat.row.ready = state.and_then(|state| {
+                let player = state.entrants().find(|player| player.id == seat.id)?;
+                Some(player.ready)
+            });
+        }
     }
 
     /// Scores from another cabinet. This cabinet's own come from the game.
@@ -304,7 +322,6 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Player;
     use super::*;
 
     fn player(id: &str, cab: &str, side: usize) -> Player {
@@ -315,6 +332,7 @@ mod tests {
             side: Some(side),
             connected: true,
             forfeited: false,
+            ready: false,
         }
     }
 

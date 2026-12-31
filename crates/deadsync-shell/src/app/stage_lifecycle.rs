@@ -291,7 +291,10 @@ impl App {
         }
         if !finish.lua_reload {
             let charts = (0..gs.num_players()).map(|player| gs.charts()[player].short_hash.as_str());
-            self.showdown.song_started(charts, song.precise_last_second());
+            let lead_in = gs.stage_lead_in_seconds();
+            if self.showdown.song_started(charts, song.precise_last_second(), lead_in) {
+                self.audio.hold_next_music();
+            }
         }
         if !finish.restart && !finish.lua_reload {
             let side = crate::requestline::requests_side();

@@ -1,15 +1,19 @@
 //! App-lifetime Showdown connection and the board gameplay draws.
 use deadsync_assets::gameplay_stage::GameplayCoreState;
+use deadsync_audio_stream::AudioControl;
 use deadsync_config::dirs::AppDirs;
 use deadsync_gameplay::GameplayInputPlayerSide;
 use deadsync_online::showdown::{self, Command, Stage, Update};
 use deadsync_profile::PlayerSide;
-use deadsync_score::showdown::{Board, FULL, LiveScore};
+use deadsync_score::showdown::{Board, FULL, LiveScore, Match, Phase};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+use sync::{Hold, Start};
 
 mod practice;
+mod sync;
 
 struct Link {
     commands: Sender<Command>,
@@ -20,8 +24,14 @@ struct Link {
 pub(crate) struct Runtime {
     link: Option<Link>,
     board: Board,
-    /// The chart hash the match picked last, while it is to be played.
-    chart_hash: Option<String>,
+    state: Option<Match>,
+    connected: bool,
+    /// Add this to the host clock to get the server's, in nanoseconds.
+    clock_offset: Option<i64>,
+    /// Set while the loaded song waits for the other cabinets.
+    hold: Option<Hold>,
+    /// When second 0 should be heard by the host clock, until that is checked.
+    second_zero: Option<i64>,
     players: [Option<String>; 2],
     /// Playing the match's chart. Any other song is not the match's business.
     playing: bool,
@@ -103,7 +113,11 @@ impl Runtime {
         Self {
             link: stage.and_then(|stage| spawn(stage, cabinet.clone())),
             board: Board::new(cabinet),
-            chart_hash: None,
+            state: None,
+            connected: false,
+            clock_offset: None,
+            hold: None,
+            second_zero: None,
             players: [None, None],
             playing: false,
             entered: [false; 2],
@@ -122,13 +136,102 @@ impl Runtime {
         };
         for update in link.updates.try_iter() {
             match update {
-                Update::Connected(_) => {}
+                Update::Connected(connected) => {
+                    self.connected = connected;
+                    if let Some(hold) = &mut self.hold {
+                        hold.offline = (!connected).then(Instant::now);
+                    }
+                }
                 Update::Match(state) => {
-                    self.chart_hash.clone_from(&state.chart_hash);
-                    self.board.set_match(state);
+                    let old = self.state.as_ref();
+                    if old.is_some_and(|old| old.code == state.code && old.version > state.version) {
+                        continue;
+                    }
+                    if let Some(hold) = &mut self.hold {
+                        hold.heard(&state, Instant::now());
+                    }
+                    self.board.set_match(state.clone());
+                    self.state = Some(state);
+                    if self.hold.is_some() {
+                        self.board.set_waiting(self.state.as_ref());
+                        self.say_ready();
+                    }
                 }
                 Update::Frame(frame) => self.board.apply(&frame),
+                Update::ClockOffset(offset) => self.clock_offset = Some(offset),
             }
+        }
+    }
+
+    /// Players at this cabinet, by side, that the match's next song waits for.
+    fn entrants_here(&self) -> [Option<bool>; 2] {
+        let mut ready = [None; 2];
+        for player in self.state.iter().flat_map(Match::entrants) {
+            if let Some(side) = self.board.local_side(player) {
+                ready[side] = Some(player.ready);
+            }
+        }
+        ready
+    }
+
+    /// Tells the match this cabinet has its chart loaded, unless it knows.
+    /// Picking the chart again, or a lost connection, makes it forget.
+    fn say_ready(&self) {
+        let (Some(link), Some(hold), Some(state)) = (&self.link, &self.hold, &self.state) else {
+            return;
+        };
+        let here = self.entrants_here();
+        let same = state.chart_hash.as_deref() == Some(hold.chart_hash.as_str());
+        if same && state.phase == Phase::Ready && here.contains(&Some(false)) {
+            let _ = link.commands.send(Command::Ready {
+                sides: here.map(|side| side.is_some()),
+                chart_hash: hold.chart_hash.clone(),
+                lead_ms: (hold.lead_seconds * 1000.0) as u32,
+            });
+        }
+    }
+
+    /// Every gameplay frame, before the game's own: starts a waiting song when
+    /// it is time.
+    pub(crate) fn sync_start(&mut self, game: &mut GameplayCoreState, audio: &mut AudioControl) {
+        let Some(hold) = &self.hold else {
+            return;
+        };
+        let host_now = deadlib_platform::host_time::now_nanos() as i64;
+        let start = hold.start(
+            self.state.as_ref(),
+            self.clock_offset,
+            host_now,
+            Instant::now(),
+        );
+        match start {
+            Start::Wait => return,
+            Start::At(at) => {
+                audio.start_held_music(Some(at as u64));
+                self.second_zero = Some(at + sync::nanos(hold.lead_seconds));
+            }
+            Start::Shortened { at, lead_seconds } => {
+                audio.start_next_music_at(at as u64);
+                game.restart_stage_music_with_lead_in(lead_seconds);
+                self.second_zero = Some(at + sync::nanos(lead_seconds));
+            }
+            Start::Now => audio.start_held_music(None),
+        }
+        deadlib_log::info!("Showdown Sync Start: {start:?}, at {host_now} by this clock.");
+        let Some(hold) = self.hold.take() else {
+            return;
+        };
+        self.board.set_waiting(None);
+        self.send_song_start(hold.chart_hash);
+    }
+
+    fn send_song_start(&self, chart_hash: String) {
+        if let Some(link) = &self.link {
+            let _ = link.commands.send(Command::SongStart {
+                run: random_id(),
+                chart_hash,
+                seconds: self.song_length_ms.div_ceil(1000),
+            });
         }
     }
 
@@ -152,41 +255,67 @@ impl Runtime {
         (self.playing && self.board.rows().len() > 0).then_some(&self.board)
     }
 
-    /// Any start, a restart included: each is a new attempt.
+    /// Any start, a restart included: each is a new attempt. `true` when its
+    /// music has to wait for the other cabinets, which `sync_start` ends.
     pub(crate) fn song_started<'a>(
         &mut self,
         charts: impl Iterator<Item = &'a str>,
         seconds: f32,
-    ) {
+        lead_seconds: f32,
+    ) -> bool {
         self.song_ended(true);
         self.sync_players();
-        let Some(chart_hash) = self.chart_hash.clone() else {
-            return;
+        let Some(state) = self.state.as_ref() else {
+            return false;
+        };
+        let Some(chart_hash) = state.chart_hash.clone() else {
+            return false;
         };
         self.entered = [false; 2];
         for (entered, hash) in self.entered.iter_mut().zip(charts) {
             *entered = hash.trim().eq_ignore_ascii_case(&chart_hash);
         }
-        if self.entered == [false; 2] {
-            return;
+        if self.entered == [false; 2] || self.link.is_none() {
+            return false;
         }
-        let Some(link) = &self.link else {
-            return;
-        };
-        let _ = link.commands.send(Command::SongStart {
-            run: random_id(),
-            chart_hash,
-            seconds: seconds.max(0.0).ceil() as u32,
-        });
         self.song_length_ms = (seconds.max(0.0) * 1000.0) as u32;
         self.practice_seed = deadlib_random::random_u64();
         self.board.start_song(self.song_length_ms);
         self.playing = true;
         self.scores = [None; 2];
+
+        let hold = Hold {
+            chart_hash,
+            lead_seconds,
+            offline: (!self.connected).then(Instant::now),
+            all_ready: None,
+        };
+        // Playing again after an equipment failure: the others are long gone.
+        let host_now = deadlib_platform::host_time::now_nanos() as i64;
+        let start = hold.start(Some(state), self.clock_offset, host_now, Instant::now());
+        if start == Start::Now || self.entrants_here() == [None; 2] {
+            self.send_song_start(hold.chart_hash);
+            return false;
+        }
+        self.hold = Some(hold);
+        self.board.set_waiting(self.state.as_ref());
+        self.say_ready();
+        true
     }
 
     /// Every gameplay frame: this cabinet's own scores, straight to the board.
-    pub(crate) fn observe(&mut self, game: &GameplayCoreState) {
+    /// `clock` is a host time and the music's position then, as heard.
+    pub(crate) fn observe(&mut self, game: &GameplayCoreState, clock: Option<(u64, i64)>) {
+        if let (Some(second_zero), Some((host, music))) = (self.second_zero, clock)
+            && music >= 1_000_000_000
+        {
+            self.second_zero = None;
+            let heard = host as i64 - (music as f64 / f64::from(game.music_rate())) as i64;
+            deadlib_log::info!(
+                "Showdown Sync Start: second 0 was heard at {heard}, {:+.3} ms from the plan.",
+                (heard - second_zero) as f64 / 1e6
+            );
+        }
         let Some(link) = &self.link else {
             return;
         };
@@ -217,12 +346,18 @@ impl Runtime {
     }
 
     pub(crate) fn song_ended(&mut self, quit: bool) {
+        self.second_zero = None;
         if !std::mem::take(&mut self.playing) {
             return;
         }
         let Some(link) = &self.link else {
             return;
         };
+        if self.hold.take().is_some() {
+            self.board.set_waiting(None);
+            let _ = link.commands.send(Command::NotReady);
+            return;
+        }
         if !quit {
             // The whole chart was played, so what is not earned is lost.
             for score in self.scores.iter_mut().flatten() {

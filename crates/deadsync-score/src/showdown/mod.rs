@@ -7,9 +7,11 @@
 //! EX earned so far: that climbs with every note, so two cabinets a few
 //! milliseconds apart would show a gap nobody made.
 mod board;
+mod clock;
 mod wire;
 
 pub use board::{Board, Drop, Row, Slip};
+pub use clock::ServerClock;
 pub use wire::{Incoming, Outgoing};
 
 use deadsync_rules::judgment::{ExScoreData, ex_score_percent, predictive_ex_score_percents};
@@ -108,6 +110,18 @@ pub struct Player {
     pub side: Option<usize>,
     pub connected: bool,
     pub forfeited: bool,
+    /// Has the match's chart loaded, and waits for it to start.
+    pub ready: bool,
+}
+
+/// What the match is doing, as far as a cabinet needs to know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    /// A chart is picked and waits to be played.
+    Ready,
+    Playing,
+    #[default]
+    Between,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -115,11 +129,26 @@ pub struct Match {
     pub code: String,
     pub version: u32,
     pub title: String,
+    pub phase: Phase,
     /// The chart waiting to be played or being played.
     pub chart_hash: Option<String>,
+    /// Sync Start: when second 0 of the song is heard, in nanoseconds on the
+    /// server's clock.
+    pub start_at: Option<i64>,
+    /// Who plays a tiebreaker. Empty for a normal song, which everyone plays.
+    pub tiebreak: Vec<String>,
     pub players: Vec<Player>,
     /// Match points so far, by player id.
     pub points: Vec<(String, u32)>,
+}
+
+impl Match {
+    /// Those the song waits for.
+    pub fn entrants(&self) -> impl Iterator<Item = &Player> {
+        self.players.iter().filter(|player| {
+            !player.forfeited && (self.tiebreak.is_empty() || self.tiebreak.contains(&player.id))
+        })
+    }
 }
 
 /// Scores from one cabinet.

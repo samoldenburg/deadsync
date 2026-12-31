@@ -256,6 +256,9 @@ fn gap_text(row: &Row) -> String {
     if !row.connected && !row.score.done {
         return "OFFLINE".to_owned();
     }
+    if let Some(ready) = row.ready {
+        return if ready { "READY" } else { "WAITING" }.to_owned();
+    }
     let mut text = String::with_capacity(8);
     if row.gap != 0 {
         text.push(if row.place == 1 { '+' } else { '-' });
@@ -755,6 +758,7 @@ mod tests {
             place: 1,
             gap: 5,
             points: 0,
+            ready: None,
         }
     }
 
@@ -766,6 +770,10 @@ mod tests {
         assert_eq!(gap_text(&row), "-1.42");
         row.gap = 0;
         assert_eq!(gap_text(&row), "0.00");
+        row.ready = Some(false);
+        assert_eq!(gap_text(&row), "WAITING");
+        row.ready = Some(true);
+        assert_eq!(gap_text(&row), "READY");
         row.score.failed = true;
         assert_eq!(gap_text(&row), "FAILED");
     }

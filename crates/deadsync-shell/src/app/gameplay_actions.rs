@@ -28,6 +28,7 @@ impl App {
         let Some(gameplay) = self.state.screens.gameplay_state.as_mut() else {
             return;
         };
+        self.showdown.sync_start(&mut gameplay.stage.gameplay, &mut self.audio);
         let mut effects = gameplay_runtime::update(
             gameplay,
             delta_time,
@@ -38,7 +39,10 @@ impl App {
             &mut self.state.screens.gameplay_score_cursor,
             &mut self.state.screens.gameplay_telemetry,
         );
-        self.showdown.observe(&gameplay.stage.gameplay);
+        self.showdown.observe(
+            &gameplay.stage.gameplay,
+            self.state.screens.gameplay_telemetry.frame_clock,
+        );
         if let Some(board) = self.showdown.board() {
             gameplay.presentation.sync_showdown(board, delta_time);
         }

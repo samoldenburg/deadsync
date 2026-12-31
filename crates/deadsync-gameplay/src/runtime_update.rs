@@ -3730,6 +3730,19 @@ where
         }
     }
 
+    /// Real seconds from the start of the stage's music to second 0 of the song.
+    #[must_use]
+    pub fn stage_lead_in_seconds(&self) -> f32 {
+        self.clock.audio_clock.stream_lead_in_seconds(self.music_rate())
+    }
+
+    /// Starts the stage's music again, closer to second 0 than it was.
+    pub fn restart_stage_music_with_lead_in(&mut self, real_seconds: f32) {
+        let seconds = real_seconds.max(0.0) * normalized_song_rate(self.music_rate());
+        self.clock.audio_clock.set_lead_in_seconds(seconds);
+        self.start_stage_music();
+    }
+
     pub fn start_stage_music(&mut self) {
         let lead_in = self.clock.audio_clock.positive_lead_in_seconds();
         let stream_lead_in = self

@@ -1,7 +1,7 @@
 use crate::position::publish_callback_window_start_nanos_with_device_clock;
 use crate::ring::{AudioRenderHandle, MusicBlock};
 use crate::{
-    ActiveSfx, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx,
+    ActiveSfx, MAX_ACTIVE_SFX, MUSIC_HELD, MixControls, MusicMapSeg, QueuedSfx,
     f32_to_i16, i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
     music_map_generation, music_target_gain, music_total_frames, music_track_active_relaxed,
     music_track_has_started, music_track_start_frame, note_timing_diag_callback_gap,
@@ -38,6 +38,8 @@ pub struct RenderState {
     active_sample: usize,
     /// Last consumed music endpoint, also valid when a pause begins at a block boundary.
     music_cursor: Option<(u64, f64)>,
+    /// The stream frame a waiting track begins on. Zero when none waits.
+    music_start_frame: u64,
     music_map_generation: u64,
     acknowledged_music_generation: Option<u64>,
     stale_blocks_left: usize,
@@ -182,6 +184,7 @@ impl RenderState {
             active_music: None,
             active_sample: 0,
             music_cursor: None,
+            music_start_frame: 0,
             music_map_generation: music_map_generation(),
             acknowledged_music_generation: None,
             stale_blocks_left: capacity_blocks,
@@ -203,6 +206,7 @@ impl RenderState {
             let _ = self.recycle_active();
         }
         let total_before = music_total_frames();
+        self.music_start_frame = self.music_start_frame_at(total_before, anchor_nanos);
         let callback_gap_ns =
             note_timing_diag_callback_gap(anchor_nanos).unwrap_or_default();
         publish_callback_window_start_nanos_with_device_clock(
@@ -211,6 +215,22 @@ impl RenderState {
             device_correlated,
         );
         (total_before, callback_gap_ns)
+    }
+
+    /// Places a timed music start on the stream, from when this buffer is heard.
+    /// Worked out again for every buffer, so the last one before the start,
+    /// whose time is known best, decides the exact frame.
+    fn music_start_frame_at(&self, total_before: u64, anchor_nanos: u64) -> u64 {
+        let start = self.controls.music_start_nanos();
+        if start == 0 || music_track_has_started() {
+            return 0;
+        }
+        if start == MUSIC_HELD || anchor_nanos == 0 {
+            return u64::MAX;
+        }
+        let ahead = u128::from(start.saturating_sub(anchor_nanos));
+        let frames = (ahead * u128::from(self.transport.sample_rate_hz()) + 500_000_000) / 1_000_000_000;
+        total_before.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX))
     }
 
     #[inline(always)]
@@ -300,6 +320,27 @@ impl RenderState {
         let len = if DIRECT_PCM { pcm.len() } else { mix_f32.len() };
         let channels = self.device_channels.max(1);
         let frames = len / channels;
+        let hold = self
+            .music_start_frame
+            .saturating_sub(total_before)
+            .min(frames as u64) as usize;
+        if hold > 0 {
+            if DIRECT_PCM {
+                pcm[..hold * channels].fill(0);
+            } else {
+                mix_f32[..hold * channels].fill(0.0);
+            }
+        }
+        if hold == frames && hold > 0 {
+            // Stale blocks of the last track still make way for this one's.
+            self.load_music_block();
+            if DIRECT_PCM {
+                pcm.fill(0);
+            } else {
+                mix_f32.fill(0.0);
+            }
+            return 0;
+        }
         if self.controls.stream_paused() {
             // Inspect the next block so generation changes still discard stale
             // audio, but retain its sample cursor until music is resumed.
@@ -337,7 +378,7 @@ impl RenderState {
             return len;
         }
         let mut track_frame_start = None;
-        let mut frame = 0;
+        let mut frame = hold;
         while frame < frames && self.load_music_block() {
             let Some(active) = self.active_music.as_ref() else {
                 break;
@@ -346,8 +387,9 @@ impl RenderState {
             let available_frames = (active.samples().len() - self.active_sample) / channels;
             let take = available_frames.min(frames - frame);
             let track_frame_start = *track_frame_start.get_or_insert_with(|| {
-                mark_music_track_started(total_before);
-                total_before.saturating_sub(music_track_start_frame()) as i64
+                let first = total_before + hold as u64;
+                mark_music_track_started(first);
+                first.saturating_sub(music_track_start_frame()) as i64 - hold as i64
             });
             let block_frame = self.active_sample / channels;
             let consumed = take * channels;
@@ -634,7 +676,11 @@ impl Drop for RenderState {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIX_CHUNK_FRAMES, MUSIC_GAIN_MAX_STEP, RenderState, write_i16_samples};
+    use super::{
+        CallbackInfo, MIX_CHUNK_FRAMES, MUSIC_GAIN_MAX_STEP, OutputBufferMut, RenderState,
+        write_i16_samples,
+    };
+    use crate::MUSIC_HELD;
     use crate::ring::{
         AudioRenderHandle, MusicBlockTiming, MusicBlockWriter, PlayedMapReader, music_transport,
     };
@@ -895,6 +941,62 @@ mod tests {
                 assert_eq!(seg.stream_frame_start, 60);
                 assert_eq!(seg.music_start_sec, 20.0 * SEC_PER_FRAME);
                 assert_eq!(seg.music_sec_per_frame, SEC_PER_FRAME);
+            }
+        }
+    }
+
+    #[test]
+    fn a_timed_start_opens_on_the_exact_frame() {
+        let _guard = GlobalAudioGuard::acquire();
+        const FRAMES: usize = 256;
+        const ANCHOR: u64 = 5_000_000_000;
+        let nanos = |frames: u64| frames * 1_000_000_000 / u64::from(SAMPLE_RATE);
+        for integer_output in [false, true] {
+            for wait in [0u64, 1, 255, 256, 700] {
+                reset_levels();
+                crate::reset_music_stream_clock_state();
+                activate_music_track();
+                let generation = music_map_generation();
+                let (mut stream, render_handle) = music_transport(SAMPLE_RATE, CHANNELS);
+                push_all(&mut stream.writer, &[8192; 2000 * CHANNELS], generation, 0);
+                let mut render = test_render(render_handle);
+                render.music_gain_current = 1.0;
+                let controls = Arc::clone(&render.controls);
+                let begin = crate::music_total_frames();
+                let mut buffer = 0;
+                let mut heard = Vec::new();
+                let mut callback = |render: &mut RenderState| {
+                    let info = CallbackInfo { anchor_nanos: ANCHOR + nanos(buffer * FRAMES as u64) };
+                    buffer += 1;
+                    let none = std::iter::empty::<QueuedSfx>;
+                    let report = if integer_output {
+                        let mut out = [i16::MAX; FRAMES * CHANNELS];
+                        let report = render.render(OutputBufferMut::I16(&mut out), info, none());
+                        heard.extend(out.iter().step_by(CHANNELS).map(|&s| s != 0));
+                        report
+                    } else {
+                        let mut out = [1.0f32; FRAMES * CHANNELS];
+                        let report = render.render(OutputBufferMut::F32(&mut out), info, none());
+                        heard.extend(out.iter().step_by(CHANNELS).map(|&s| s != 0.0));
+                        report
+                    };
+                    assert!(!report.output_underrun, "waiting is not an underrun");
+                };
+                // Undecided: nothing is heard, and nothing is used up.
+                controls.set_music_start_nanos(MUSIC_HELD);
+                callback(&mut render);
+                assert!(!crate::music_track_has_started());
+                controls.set_music_start_nanos(ANCHOR + nanos(FRAMES as u64 + wait));
+                for _ in 0..4 {
+                    callback(&mut render);
+                }
+                let first = FRAMES + wait as usize;
+                assert_eq!(heard.iter().position(|&sound| sound), Some(first), "wait {wait}");
+                assert!(heard[first..].iter().all(|&sound| sound));
+                assert_eq!(music_track_start_frame(), begin + first as u64);
+                let seg = pop_map(&mut stream.played_map).1;
+                assert_eq!((seg.stream_frame_start, seg.music_start_sec), (0, 0.0));
+                stop_music_track();
             }
         }
     }

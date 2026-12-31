@@ -5,7 +5,8 @@ use crate::smo_search::percent_encode;
 use crate::{network, requestline};
 use deadlib_log::{debug, info, warn};
 use deadlib_net::websocket::{self, Limits, Message, Socket};
-use deadsync_score::showdown::{Frame, Incoming, LiveScore, Match, Outgoing};
+use deadlib_os::host_time::now_nanos;
+use deadsync_score::showdown::{Frame, Incoming, LiveScore, Match, Outgoing, ServerClock};
 use std::io::{self, ErrorKind};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,11 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_WAIT: Duration = Duration::from_millis(10);
 const FRAME_EVERY: Duration = Duration::from_millis(100);
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(1);
+/// Probes of the server's clock: a burst when it is about to matter, then a few
+/// to keep up. None during a song.
+const PROBE_BURST: u32 = 12;
+const PROBE_BURST_EVERY: Duration = Duration::from_millis(150);
+const PROBE_EVERY: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(60);
 /// A match is live: come back quickly, and keep trying.
 const RETRY_EVERY: Duration = Duration::from_secs(2);
@@ -28,6 +34,14 @@ const RETRY_EVERY: Duration = Duration::from_secs(2);
 pub enum Command {
     /// Who is at this cabinet, by side.
     Players([Option<String>; 2]),
+    /// The match's chart is loaded for these sides, and waits for its start.
+    Ready {
+        sides: [bool; 2],
+        chart_hash: String,
+        lead_ms: u32,
+    },
+    /// It was left before it started.
+    NotReady,
     SongStart {
         run: String,
         chart_hash: String,
@@ -47,6 +61,8 @@ pub enum Update {
     Connected(bool),
     Match(Match),
     Frame(Frame),
+    /// Add this to the host clock to get the server's, in nanoseconds.
+    ClockOffset(i64),
 }
 
 /// The song being played, kept across reconnects so a cabinet that drops out
@@ -63,6 +79,7 @@ struct Song {
 #[derive(Default)]
 struct Session {
     players: Option<[Option<String>; 2]>,
+    ready: Vec<Outgoing>,
     song: Option<Song>,
     /// The last result, until the server has it.
     end: Option<(Outgoing, Outgoing)>,
@@ -72,11 +89,28 @@ impl Session {
     fn take(&mut self, command: Command) {
         match command {
             Command::Players(players) => self.players = Some(players),
+            Command::Ready {
+                sides,
+                chart_hash,
+                lead_ms,
+            } => {
+                self.ready = (0..2)
+                    .filter(|&side| sides[side])
+                    .map(|side| Outgoing::Ready {
+                        side,
+                        ready: true,
+                        chart_hash: chart_hash.clone(),
+                        lead_ms,
+                    })
+                    .collect();
+            }
+            Command::NotReady => self.ready.clear(),
             Command::SongStart {
                 run,
                 chart_hash,
                 seconds,
             } => {
+                self.ready.clear();
                 self.end = None;
                 self.song = Some(Song {
                     start: Outgoing::SongStart {
@@ -120,8 +154,39 @@ impl Session {
         let players = self.players.clone().map(Outgoing::Players);
         players
             .into_iter()
+            .chain(self.ready.iter().cloned())
             .chain(self.song.as_ref().map(|song| song.start.clone()))
             .collect()
+    }
+
+    /// Takes a command, and gives what to tell the server now. Without a
+    /// connection that is lost, and `introduction` says it later.
+    fn news(&mut self, command: Command) -> Vec<Outgoing> {
+        let mut news = Vec::new();
+        match &command {
+            Command::Players(players) => news.push(Outgoing::Players(players.clone())),
+            Command::NotReady => {
+                news.append(&mut self.ready);
+                for message in &mut news {
+                    if let Outgoing::Ready { ready, .. } = message {
+                        *ready = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let (readied, started) = (
+            matches!(command, Command::Ready { .. }),
+            matches!(command, Command::SongStart { .. }),
+        );
+        self.take(command);
+        if readied {
+            news.extend(self.ready.iter().cloned());
+        }
+        if started {
+            news.extend(self.song.as_ref().map(|song| song.start.clone()));
+        }
+        news
     }
 
     /// The next score frame, when one is due.
@@ -278,12 +343,16 @@ fn serve(
     // The server answers hello with its own, and takes nothing before that.
     let mut joined = false;
     let mut last_sent = Instant::now();
+    let mut clock = ServerClock::default();
+    let (mut probes, mut probe_at) = (0, Instant::now());
     loop {
         if cancel.load(Ordering::Acquire) {
             return true;
         }
         // One read gives everything else a turn; frames are small and few.
-        match socket.read() {
+        let read = socket.read();
+        let heard_at = now_nanos() as i64;
+        match read {
             Ok(Message::Text(text)) => match Incoming::parse(text) {
                 Some(Incoming::Hello { state, frames }) => {
                     info!("Showdown connected to match {}.", state.code);
@@ -293,12 +362,19 @@ fn serve(
                         publish(Update::Frame(frame));
                     }
                     joined = true;
+                    (probes, probe_at) = (PROBE_BURST, Instant::now());
                     if !session.introduction().iter().all(|m| send(socket, m)) {
                         return false;
                     }
                 }
                 Some(Incoming::Match(state)) => publish(Update::Match(state)),
                 Some(Incoming::Frame(frame)) => publish(Update::Frame(frame)),
+                Some(Incoming::Clock { t0, t1, t2 }) => {
+                    clock.take(t0, t1, t2, heard_at);
+                    if let Some(offset) = clock.offset() {
+                        publish(Update::ClockOffset(offset));
+                    }
+                }
                 Some(Incoming::Error { code, message }) => {
                     warn!("Showdown error {code}: {message}");
                 }
@@ -322,17 +398,11 @@ fn serve(
         loop {
             match commands.try_recv() {
                 Ok(command) => {
-                    let news = match &command {
-                        Command::Players(players) => Some(Outgoing::Players(players.clone())),
-                        _ => None,
-                    };
-                    let start = matches!(command, Command::SongStart { .. });
-                    session.take(command);
-                    let news = news.or_else(|| {
-                        let song = session.song.as_ref().filter(|_| start);
-                        song.map(|song| song.start.clone())
-                    });
-                    if joined && news.is_some_and(|news| !send(socket, &news)) {
+                    if matches!(command, Command::Ready { .. }) {
+                        (probes, probe_at) = (PROBE_BURST, Instant::now());
+                    }
+                    let news = session.news(command);
+                    if joined && !news.iter().all(|message| send(socket, message)) {
                         return false;
                     }
                 }
@@ -355,6 +425,15 @@ fn serve(
             session.end = None;
         }
         let now = Instant::now();
+        if session.song.is_none() && now >= probe_at {
+            let t0 = now_nanos() as i64;
+            if !send(socket, &Outgoing::Clock { t0 }) {
+                return false;
+            }
+            last_sent = now;
+            probes = u32::saturating_sub(probes, 1);
+            probe_at = now + if probes > 0 { PROBE_BURST_EVERY } else { PROBE_EVERY };
+        }
         let due = session
             .frame(now)
             .or_else(|| (now.duration_since(last_sent) >= PING_EVERY).then_some(Outgoing::Ping));
@@ -471,6 +550,29 @@ mod tests {
             [Outgoing::Players(_), Outgoing::SongStart { .. }]
         ));
         assert!(session.frame(t).is_some(), "the score goes again at once");
+    }
+
+    #[test]
+    fn a_cabinet_is_ready_until_it_starts_or_backs_out() {
+        let ready = || Command::Ready {
+            sides: [false, true],
+            chart_hash: "ab".into(),
+            lead_ms: 5000,
+        };
+        let mut session = Session::default();
+        assert!(matches!(
+            session.news(ready())[..],
+            [Outgoing::Ready { side: 1, ready: true, .. }]
+        ));
+        assert_eq!(session.introduction().len(), 1, "said again after a reconnect");
+        assert!(matches!(
+            session.news(Command::NotReady)[..],
+            [Outgoing::Ready { side: 1, ready: false, .. }]
+        ));
+        assert!(session.introduction().is_empty());
+        session.news(ready());
+        assert!(matches!(session.news(start())[..], [Outgoing::SongStart { .. }]));
+        assert!(matches!(session.introduction()[..], [Outgoing::SongStart { .. }]));
     }
 
     #[test]

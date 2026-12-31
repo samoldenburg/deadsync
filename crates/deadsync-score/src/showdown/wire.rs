@@ -1,6 +1,6 @@
 //! Showdown protocol 1, without the transport. Every message is one JSON text
 //! frame with a `type`; unknown types and fields are ignored.
-use super::{Frame, Judgments, LiveScore, Match, Player};
+use super::{Frame, Judgments, LiveScore, Match, Phase, Player};
 use deadlib_serialize::{
     json::{self, Encode, OrderedValue, ValueDecode, ValueDecodeError, Writer},
     json_decode_value_struct, json_field,
@@ -8,11 +8,22 @@ use deadlib_serialize::{
 
 pub const PROTOCOL: u32 = 1;
 
+/// Times travel in milliseconds with a fraction.
+const NANOS_PER_MS: f64 = 1e6;
+
+fn nanos(ms: f64) -> i64 {
+    (ms * NANOS_PER_MS).round() as i64
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outgoing {
     Hello { cab_id: String, cab_name: String },
     Players([Option<String>; 2]),
     Ping,
+    /// A probe of the server's clock, sent at `t0` by this computer's.
+    Clock { t0: i64 },
+    /// One side has the chart loaded, and scrolls for `lead_ms` before second 0.
+    Ready { side: usize, ready: bool, chart_hash: String, lead_ms: u32 },
     SongStart { run: String, chart_hash: String, seconds: u32 },
     Frame { run: String, seq: u32, song_ms: u32, scores: [Option<LiveScore>; 2] },
     SongEnd { run: String, scores: [Option<LiveScore>; 2], quit: bool },
@@ -111,6 +122,17 @@ impl Encode for Outgoing {
                 object.field_name(json_field!("players"), &Seated(names));
             }
             Self::Ping => object.field_name(json_field!("type"), "ping"),
+            Self::Clock { t0 } => {
+                object.field_name(json_field!("type"), "clock");
+                object.field_name(json_field!("t0"), &(*t0 as f64 / NANOS_PER_MS));
+            }
+            Self::Ready { side, ready, chart_hash, lead_ms } => {
+                object.field_name(json_field!("type"), "ready");
+                object.field_name(json_field!("side"), ["P1", "P2"][*side]);
+                object.field_name(json_field!("ready"), ready);
+                object.field_name(json_field!("chartHash"), chart_hash);
+                object.field_name(json_field!("leadMs"), lead_ms);
+            }
             Self::SongStart { run, chart_hash, seconds } => {
                 object.field_name(json_field!("type"), "song-start");
                 object.field_name(json_field!("run"), run);
@@ -145,6 +167,9 @@ pub enum Incoming {
     Hello { state: Match, frames: Vec<Frame> },
     Match(Match),
     Frame(Frame),
+    /// `t0` as it was sent; `t1` and `t2` are the server's clock as the probe
+    /// came in and as this left. Nanoseconds.
+    Clock { t0: i64, t1: i64, t2: i64 },
     Error { code: String, message: String },
     Other,
 }
@@ -230,6 +255,7 @@ struct PlayerWire {
     side: Option<String>,
     connected: bool,
     forfeited: bool,
+    ready: bool,
 }
 
 json_decode_value_struct!(PlayerWire, "Player", {
@@ -239,6 +265,7 @@ json_decode_value_struct!(PlayerWire, "Player", {
     side: default => "side",
     connected: default => "connected",
     forfeited: default => "forfeited",
+    ready: default => "ready",
 });
 
 struct StandingWire {
@@ -265,6 +292,8 @@ struct MatchWire {
     title: String,
     phase: String,
     current: Option<ChartWire>,
+    start_at: Option<f64>,
+    tiebreak: Vec<String>,
     players: Vec<PlayerWire>,
     standings: Vec<StandingWire>,
 }
@@ -275,6 +304,8 @@ json_decode_value_struct!(MatchWire, "Match", {
     title: default => "title",
     phase: default => "phase",
     current: default => "current",
+    start_at: default => "startAt",
+    tiebreak: default => "tiebreak",
     players: default => "players",
     standings: default => "standings",
 });
@@ -282,13 +313,21 @@ json_decode_value_struct!(MatchWire, "Match", {
 impl ValueDecode for Match {
     fn decode_value(value: OrderedValue<'_>) -> Result<Self, ValueDecodeError> {
         let wire = MatchWire::decode_value(value)?;
+        let phase = match wire.phase.as_str() {
+            "ready" => Phase::Ready,
+            "playing" => Phase::Playing,
+            _ => Phase::Between,
+        };
         Ok(Self {
+            phase,
+            start_at: wire.start_at.map(nanos),
+            tiebreak: wire.tiebreak,
             code: wire.code,
             version: wire.version,
             title: wire.title,
             chart_hash: wire
                 .current
-                .filter(|_| matches!(wire.phase.as_str(), "ready" | "playing"))
+                .filter(|_| phase != Phase::Between)
                 .map(|chart| chart.hash),
             players: wire
                 .players
@@ -304,6 +343,7 @@ impl ValueDecode for Match {
                     },
                     connected: player.connected,
                     forfeited: player.forfeited,
+                    ready: player.ready,
                 })
                 .collect(),
             points: wire
@@ -331,6 +371,18 @@ struct MatchMessage {
 
 json_decode_value_struct!(MatchMessage, "MatchMessage", {
     state: required => "match",
+});
+
+struct ClockWire {
+    t0: f64,
+    t1: f64,
+    t2: f64,
+}
+
+json_decode_value_struct!(ClockWire, "Clock", {
+    t0: required => "t0",
+    t1: required => "t1",
+    t2: required => "t2",
 });
 
 struct ErrorWire {
@@ -362,6 +414,10 @@ impl Incoming {
             }
             "match" => Self::Match(MatchMessage::decode_value(message).ok()?.state),
             "frame" => Self::Frame(Frame::decode_value(message).ok()?),
+            "clock" => {
+                let clock = ClockWire::decode_value(message).ok()?;
+                Self::Clock { t0: nanos(clock.t0), t1: nanos(clock.t1), t2: nanos(clock.t2) }
+            }
             "error" => {
                 let error = ErrorWire::decode_value(message).ok()?;
                 Self::Error { code: error.code, message: error.message }
@@ -401,6 +457,32 @@ mod tests {
             panic!("not a match");
         };
         assert_eq!(state.chart_hash, None);
+    }
+
+    #[test]
+    fn sync_start_matches_the_contract() {
+        let ready = Outgoing::Ready { side: 1, ready: true, chart_hash: "ab".into(), lead_ms: 5200 };
+        assert_eq!(
+            ready.to_text(),
+            r#"{"type":"ready","side":"P2","ready":true,"chartHash":"ab","leadMs":5200}"#
+        );
+        assert_eq!(Outgoing::Clock { t0: 1_500_000 }.to_text(), r#"{"type":"clock","t0":1.5}"#);
+        // The cloud's times are whole, a relay's have a fraction.
+        assert_eq!(
+            Incoming::parse(r#"{"type":"clock","t0":1.5,"t1":1798700000000,"t2":1798700000000.25}"#),
+            Some(Incoming::Clock {
+                t0: 1_500_000,
+                t1: 1_798_700_000_000_000_000,
+                t2: 1_798_700_000_000_250_112,
+            })
+        );
+        let text = r#"{"type":"match","match":{"version":1,"phase":"ready","current":{"hash":"ab"},"startAt":2000.5,
+            "tiebreak":["p2"],"players":[{"id":"p1"},{"id":"p2","ready":true}]}}"#;
+        let Some(Incoming::Match(state)) = Incoming::parse(text) else {
+            panic!("not a match");
+        };
+        assert_eq!((state.phase, state.start_at), (Phase::Ready, Some(2_000_500_000)));
+        assert_eq!(state.entrants().map(|p| p.ready).collect::<Vec<_>>(), [true]);
     }
 
     #[test]

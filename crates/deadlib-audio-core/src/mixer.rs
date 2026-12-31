@@ -36,6 +36,9 @@ impl MixBus {
     }
 }
 
+/// A music start that has not been decided yet.
+pub const MUSIC_HELD: u64 = u64::MAX;
+
 /// Session-owned controls shared by producers and the realtime mixer.
 ///
 /// The application thread updates atomic gains and generations. The audio
@@ -43,6 +46,7 @@ impl MixBus {
 pub struct MixControls {
     stream_gain: AtomicU32,
     stream_paused: AtomicBool,
+    music_start_nanos: AtomicU64,
     bus_gains: [AtomicU32; MAX_MIX_BUSES],
     bus_generations: [AtomicU64; MAX_MIX_BUSES],
 }
@@ -53,6 +57,7 @@ impl MixControls {
         Self {
             stream_gain: AtomicU32::new(1.0f32.to_bits()),
             stream_paused: AtomicBool::new(false),
+            music_start_nanos: AtomicU64::new(0),
             bus_gains: std::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
             bus_generations: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -77,6 +82,17 @@ impl MixControls {
 
     pub fn stream_paused(&self) -> bool {
         self.stream_paused.load(Ordering::Acquire)
+    }
+
+    /// When the first frame of a track that has not begun is to be heard, in
+    /// native monotonic host nanoseconds. `0` is at once; [`MUSIC_HELD`] keeps
+    /// it waiting, decoded and ready. A track already playing ignores this.
+    pub fn set_music_start_nanos(&self, at: u64) {
+        self.music_start_nanos.store(at, Ordering::Release);
+    }
+
+    pub fn music_start_nanos(&self) -> u64 {
+        self.music_start_nanos.load(Ordering::Acquire)
     }
 
     #[inline(always)]

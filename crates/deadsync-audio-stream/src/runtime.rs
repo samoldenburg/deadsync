@@ -31,6 +31,8 @@ pub type MusicGainLookup = fn(&Path, u64) -> Option<f32>;
 pub struct AudioControl {
     engine: Option<AudioEngine>,
     music_gain_lookup: Option<MusicGainLookup>,
+    /// When the next track begins: at once for `None`.
+    next_music_start: Option<u64>,
 }
 
 struct AudioEngine {
@@ -75,6 +77,7 @@ pub fn init(cfg: InitConfig) -> Result<(AudioControl, MusicClock), String> {
     Ok((
         AudioControl {
             music_gain_lookup: None,
+            next_music_start: None,
             engine: Some(AudioEngine {
                 command_sender,
                 controls: controls.clone(),
@@ -125,6 +128,7 @@ impl AudioControl {
         Self {
             engine: None,
             music_gain_lookup: None,
+            next_music_start: None,
         }
     }
 
@@ -233,7 +237,30 @@ impl AudioControl {
         stop_screen_bus();
     }
 
-    pub fn play_music(&self, path: PathBuf, cut: Cut, looping: bool, rate: f32) {
+    /// The next track loads and decodes, but waits for [`Self::start_held_music`].
+    /// Its clock stands at the start of the cut until then.
+    pub fn hold_next_music(&mut self) {
+        self.next_music_start = Some(deadlib_audio_core::MUSIC_HELD);
+    }
+
+    /// The next track's first frame is heard at this host time.
+    pub fn start_next_music_at(&mut self, host_nanos: u64) {
+        self.next_music_start = Some(host_nanos);
+    }
+
+    /// Lets a held track begin: with its first frame heard at this host time,
+    /// or as soon as possible.
+    pub fn start_held_music(&mut self, at_host_nanos: Option<u64>) {
+        if let Some(engine) = &self.engine {
+            engine.controls.set_music_start_nanos(at_host_nanos.unwrap_or(0));
+        }
+    }
+
+    pub fn play_music(&mut self, path: PathBuf, cut: Cut, looping: bool, rate: f32) {
+        let start = self.next_music_start.take().unwrap_or(0);
+        if let Some(engine) = &self.engine {
+            engine.controls.set_music_start_nanos(start);
+        }
         play_music(
             self.engine.as_ref(),
             path,
@@ -390,12 +417,12 @@ mod tests {
         }
 
         set_replaygain_enabled(true);
-        let audio = AudioControl::without_audio();
+        let mut audio = AudioControl::without_audio();
         audio.play_music("cached.ogg".into(), Cut::default(), false, 1.0);
         assert_eq!(music_target_gain(), 1.0);
         let old_track = active_music_track_id();
 
-        let audio = audio.with_music_gain_lookup(lookup);
+        let mut audio = audio.with_music_gain_lookup(lookup);
         audio.play_music("cached.ogg".into(), Cut::default(), false, 1.0);
         let current_track = active_music_track_id();
         assert_eq!(music_target_gain(), 0.75);
