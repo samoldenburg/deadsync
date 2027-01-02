@@ -192,7 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.update {
         let code = match deadsync_updater::cli::run_update(
             &dirs.exe_dir,
-            config::runtime_load::bootstrap_update_install(),
+            deadsync_updater::FOLLOWS_FORK || config::runtime_load::bootstrap_update_install(),
         ) {
             Ok(()) => 0,
             Err(err) => {
@@ -215,7 +215,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             case.data_dir().display()
         );
     }
-    deadsync_updater::action::set_install_enabled(cfg.updater_install_enabled);
+    deadsync_updater::action::set_install_enabled(
+        deadsync_updater::FOLLOWS_FORK || cfg.updater_install_enabled,
+    );
     deadlib_log::set_max_level(cfg.log_level.as_level_filter());
     logging::write_startup_report(
         StartupBuildInfo {

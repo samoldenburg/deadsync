@@ -54,6 +54,10 @@ pub const RELEASES_REPO: &str = match option_env!("DEADSYNC_UPDATE_REPO") {
     None => "pnn64/deadsync",
 };
 
+/// True for a test build that follows a fork.  Package managers never ship one,
+/// so it updates itself even where `UpdaterInstallEnabled=0`.
+pub const FOLLOWS_FORK: bool = option_env!("DEADSYNC_UPDATE_REPO").is_some();
+
 /// Environment variable that, when set, replaces the latest release URL
 /// for the duration of the process.  Intended for local end-to-end
 /// tests served by `python -m http.server` against a fixture
