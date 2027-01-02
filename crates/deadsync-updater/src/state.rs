@@ -181,8 +181,8 @@ fn discard_incompatible_release(cache: &mut UpdaterCache, target: HostTarget) {
     }
 }
 
-/// Strips a `cached_release` whose asset URLs don't point at a
-/// canonical GitHub host, unless the operator currently has the
+/// Strips a `cached_release` whose asset URLs don't point at this build's
+/// release repo on a canonical GitHub host, unless the operator currently has the
 /// release URL override active.  When stripping, also rewrites
 /// `path` so subsequent launches don't have to re-discover the
 /// taint.  Pure-ish (logs + a single `fs::write` on the rewrite path);
@@ -196,17 +196,16 @@ fn sanitize_loaded_cache(
     if override_active {
         return cache;
     }
-    let needs_strip = cache
-        .cached_release
-        .as_ref()
-        .is_some_and(|r| !cached_release_is_canonical(r));
+    let needs_strip = cache.cached_release.as_ref().is_some_and(|r| {
+        !cached_release_is_canonical(r) || !cached_release_is_from(r, crate::RELEASES_REPO)
+    });
     if !needs_strip {
         return cache;
     }
     deadlib_log::warn!(
-        "Discarding persisted updater cache: cached release asset URL host \
-         is not a canonical GitHub host (likely written while \
-         {ENV_RELEASE_URL_OVERRIDE} was set)."
+        "Discarding persisted updater cache: cached release assets are not \
+         from this build's GitHub release feed (written by a build that follows \
+         another feed, or while {ENV_RELEASE_URL_OVERRIDE} was set)."
     );
     cache.cached_release = None;
     if let Err(err) = save_cache_to(path, &cache) {
@@ -237,6 +236,17 @@ fn cached_release_is_canonical(cached: &CachedRelease) -> bool {
 
 fn asset_url_host_is_canonical(url: &str) -> bool {
     extract_host(url).is_some_and(|h| CANONICAL_RELEASE_HOSTS.contains(&h))
+}
+
+/// True when `cached` came from `repo`.  A build that follows another feed can
+/// inherit the cache of the build it replaced, and must not offer that release.
+fn cached_release_is_from(cached: &CachedRelease, repo: &str) -> bool {
+    cached.assets.iter().all(|asset| {
+        asset
+            .browser_download_url
+            .split_once(repo)
+            .is_some_and(|(before, after)| before.ends_with('/') && after.starts_with('/'))
+    })
 }
 
 /// Extracts the host portion of an `https://` URL without pulling in
@@ -665,6 +675,27 @@ mod tests {
         // One non-canonical entry taints the whole release.
         release.assets[1].browser_download_url = "http://localhost:8000/b.zip".into();
         assert!(!cached_release_is_canonical(&release));
+    }
+
+    #[test]
+    fn cached_release_from_another_feed_is_recognised() {
+        let release = CachedRelease {
+            tag: "v1.0.0".into(),
+            html_url: String::new(),
+            body: String::new(),
+            published_at: None,
+            assets: vec![CachedAsset {
+                name: "a.zip".into(),
+                browser_download_url:
+                    "https://github.com/pnn64/deadsync/releases/download/v1.0.0/a.zip".into(),
+                size: 0,
+                digest: None,
+            }],
+        };
+        assert!(cached_release_is_from(&release, "pnn64/deadsync"));
+        assert!(!cached_release_is_from(&release, "someone/deadsync"));
+        assert!(!cached_release_is_from(&release, "64/deadsync"));
+        assert!(!cached_release_is_from(&release, "pnn64/dead"));
     }
 
     #[test]

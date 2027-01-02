@@ -112,7 +112,7 @@ impl Version {
 
     pub(crate) const fn from_package(text: &'static str) -> Self {
         let Some(parts) = Parts::parse(text) else {
-            panic!("CARGO_PKG_VERSION is not valid semver; check Cargo.toml");
+            panic!("build version is not valid semver; check Cargo.toml or DEADSYNC_RELEASE_VERSION");
         };
         let [major, minor, patch] = parts.numbers;
         if parts.suffix.is_empty() {

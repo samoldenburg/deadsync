@@ -9,10 +9,17 @@ mod version;
 use version::Parts;
 pub use version::{InvalidVersion, Version};
 
-const PACKAGE_VERSION: Version = Version::from_package(env!("CARGO_PKG_VERSION"));
+/// Version this build compares against its release feed.  Test builds published
+/// outside the main feed set `DEADSYNC_RELEASE_VERSION` at compile time, e.g.
+/// `0.6.1743-showdown.2`, so they can order builds made from one package version.
+const BUILD_VERSION: &str = match option_env!("DEADSYNC_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+const PACKAGE_VERSION: Version = Version::from_package(BUILD_VERSION);
 const OVERRIDE_NAME: &str = "DEADSYNC_VERSION_OVERRIDE";
 
-/// Parse the build's [`CARGO_PKG_VERSION`] into a [`Version`].
+/// Parse the build's release version into a [`Version`].
 ///
 /// Honours the `DEADSYNC_VERSION_OVERRIDE` environment variable so e2e
 /// tests can rebuild the binary once and pretend to be an older version.
@@ -109,6 +116,7 @@ fn prefixed(prefix: &str, version: &str) -> String {
     output
 }
 
+/// Package version reported to score services, without any test build suffix.
 #[inline(always)]
 #[must_use]
 pub const fn current_static() -> &'static str {
@@ -129,7 +137,7 @@ pub fn user_agent() -> String {
 #[must_use]
 pub fn current_tag() -> String {
     with_version_override(|text, _| prefixed("v", text))
-        .unwrap_or_else(|| concat!("v", env!("CARGO_PKG_VERSION")).to_owned())
+        .unwrap_or_else(|| prefixed("v", BUILD_VERSION))
 }
 
 /// Parse a GitHub release tag such as `v0.3.871` (with or without the

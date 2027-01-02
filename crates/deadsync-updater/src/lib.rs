@@ -46,25 +46,21 @@ pub mod apply_journal;
 
 pub mod apply_unix;
 
-/// Owner/repo of the upstream release feed.  Centralised so test fixtures
-/// and CI artifacts use the same string.
-pub const RELEASES_REPO: &str = "pnn64/deadsync";
+/// Owner/repo of the release feed.  Test builds published from a fork set
+/// `DEADSYNC_UPDATE_REPO` at compile time so they follow that fork's releases
+/// instead of being replaced by the next official one.
+pub const RELEASES_REPO: &str = match option_env!("DEADSYNC_UPDATE_REPO") {
+    Some(repo) => repo,
+    None => "pnn64/deadsync",
+};
 
-/// Endpoint for the most recent non-prerelease, non-draft release.
-pub const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/pnn64/deadsync/releases/latest";
-
-/// One page of recent releases for rollbacks and update checks where
-/// the latest release is missing the host build.
-pub const LATEST_RELEASES_URL: &str =
-    "https://api.github.com/repos/pnn64/deadsync/releases?per_page=30";
-
-/// Environment variable that, when set, replaces [`LATEST_RELEASE_URL`]
+/// Environment variable that, when set, replaces the latest release URL
 /// for the duration of the process.  Intended for local end-to-end
 /// tests served by `python -m http.server` against a fixture
 /// directory; never set this in production.
 pub const ENV_RELEASE_URL_OVERRIDE: &str = "DEADSYNC_UPDATER_RELEASE_URL";
 
-/// Environment variable that, when set, replaces [`LATEST_RELEASES_URL`]
+/// Environment variable that, when set, replaces the release list URL
 /// for the duration of the process.  Same testing intent as
 /// [`ENV_RELEASE_URL_OVERRIDE`]; never set this in production.
 pub const ENV_RELEASES_URL_OVERRIDE: &str = "DEADSYNC_UPDATER_RELEASES_URL";
@@ -72,21 +68,24 @@ pub const ENV_RELEASES_URL_OVERRIDE: &str = "DEADSYNC_UPDATER_RELEASES_URL";
 /// Number of prior versions offered in the rollback picker.
 pub const ROLLBACK_VERSION_LIMIT: usize = 5;
 
-/// Resolves the URL the update check should hit.  By default this is
-/// [`LATEST_RELEASE_URL`], but [`ENV_RELEASE_URL_OVERRIDE`] can
-/// override it for local end-to-end tests.
+/// Resolves the URL the update check should hit: the most recent
+/// non-prerelease, non-draft release of [`RELEASES_REPO`].
+/// [`ENV_RELEASE_URL_OVERRIDE`] can override it for local end-to-end tests.
 #[must_use]
 pub fn release_url() -> String {
-    std::env::var(ENV_RELEASE_URL_OVERRIDE).unwrap_or_else(|_| LATEST_RELEASE_URL.to_string())
+    std::env::var(ENV_RELEASE_URL_OVERRIDE).unwrap_or_else(|_| {
+        format!("https://api.github.com/repos/{RELEASES_REPO}/releases/latest")
+    })
 }
 
-/// Resolves the URL used to enumerate recent releases.
-/// By default this is [`LATEST_RELEASES_URL`], but
-/// [`ENV_RELEASES_URL_OVERRIDE`] can override it for local end-to-end
-/// tests.
+/// Resolves the URL used to enumerate recent releases, for rollbacks and for
+/// update checks where the latest release is missing the host build.
+/// [`ENV_RELEASES_URL_OVERRIDE`] can override it for local end-to-end tests.
 #[must_use]
 pub fn releases_url() -> String {
-    std::env::var(ENV_RELEASES_URL_OVERRIDE).unwrap_or_else(|_| LATEST_RELEASES_URL.to_string())
+    std::env::var(ENV_RELEASES_URL_OVERRIDE).unwrap_or_else(|_| {
+        format!("https://api.github.com/repos/{RELEASES_REPO}/releases?per_page=30")
+    })
 }
 
 /// User-Agent header value sent with every request.  GitHub rejects API
