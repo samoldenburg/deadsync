@@ -353,7 +353,17 @@ where
             candidate: Some((note_index, 0)),
             ..LaneNoteSearch::default()
         };
-        let note_time_ns = self.chart_runtime.note_time_cache_ns[note_index];
+        let mut note_time_ns = self.chart_runtime.note_time_cache_ns[note_index];
+        if let Some(skill) = self.control.autoplay_runtime.skill {
+            let player = self.player_for_col(column);
+            let profile = &self.timing_runtime.player_judgment_timing[player].profile_music_ns;
+            let row = self.chart_runtime.notes[note_index].row_index;
+            let Some(offset) = skill.offset_music_ns(player, row, profile) else {
+                self.mark_autoplay_used();
+                return;
+            };
+            note_time_ns += offset;
+        }
         self.mark_autoplay_used();
         self.refresh_roll_life_on_step(column, frame_time_ns);
         if note_type == NoteType::Lift {

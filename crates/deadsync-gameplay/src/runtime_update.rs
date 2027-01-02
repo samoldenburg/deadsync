@@ -3268,7 +3268,7 @@ where
 
     #[inline(always)]
     pub fn apply_autosync_for_row_hits(&mut self, row_entry_index: usize) {
-        if !self.autosync_row_hits_enabled(self.autoplay_blocks_scoring()) {
+        if !self.autosync_row_hits_enabled(self.live_autoplay_enabled()) {
             return;
         }
 
@@ -3324,7 +3324,41 @@ where
         );
     }
 
+    #[must_use]
+    pub const fn autoplay_mode(&self) -> GameplayAutoplayMode {
+        match (self.autoplay_enabled(), self.control.autoplay_runtime.skill) {
+            (false, _) => GameplayAutoplayMode::Off,
+            (true, None) => GameplayAutoplayMode::Perfect,
+            (true, Some(_)) => GameplayAutoplayMode::Realistic,
+        }
+    }
+
+    pub fn set_autoplay_mode(&mut self, mode: GameplayAutoplayMode) {
+        self.set_live_autoplay_enabled(mode != GameplayAutoplayMode::Off);
+        if mode == GameplayAutoplayMode::Realistic {
+            let mut skill = AutoplaySkill::random();
+            for player in 0..self.setup.num_players {
+                let (_, end) = self.note_range_for_player(player);
+                let start = self.autoplay_cursor(player).min(end);
+                let mut rows: Vec<usize> = self.chart_runtime.notes[start..end]
+                    .iter()
+                    .filter(|note| {
+                        note.can_be_judged
+                            && !note.is_fake
+                            && !matches!(note.note_type, NoteType::Mine | NoteType::Fake)
+                    })
+                    .map(|note| note.row_index)
+                    .collect();
+                rows.dedup();
+                skill.plan_mistakes(player, &rows);
+            }
+            self.control.autoplay_runtime.skill = Some(skill);
+            deadlib_log::debug!("Autoplay is realistic (F8).");
+        }
+    }
+
     pub fn set_live_autoplay_enabled(&mut self, enabled: bool) {
+        self.control.autoplay_runtime.skill = None;
         if !self.set_stage_autoplay_enabled(enabled) {
             return;
         }
@@ -3354,7 +3388,7 @@ where
         window: TimingWindow,
         measured_offset_music_ns: SongTimeNs,
     ) -> SongTimeNs {
-        if !self.live_autoplay_enabled() {
+        if !self.live_autoplay_enabled() || self.control.autoplay_runtime.skill.is_some() {
             return measured_offset_music_ns;
         }
         let timing_profile = if player_idx < self.setup.num_players {
@@ -3408,7 +3442,8 @@ where
 
     #[inline(always)]
     pub const fn autoplay_blocks_scoring(&self) -> bool {
-        autoplay_blocks_scoring_from_flags(
+        self.control.autoplay_runtime.skill.is_none()
+            && autoplay_blocks_scoring_from_flags(
             self.progress.stage.autoplay_enabled,
             self.progress.replay.mode,
         )
@@ -3572,7 +3607,7 @@ where
             self.control.autosync.mode,
             self.progress.course_display.is_course_stage(),
             self.control.tick_mode,
-            self.progress.stage.autoplay_enabled,
+            self.autoplay_mode(),
         )
     }
 
@@ -3589,9 +3624,7 @@ where
             GameplayRawKeyPlan::SetTimingTickMode(mode) => {
                 self.apply_timing_tick_mode_command(mode, now_music_time);
             }
-            GameplayRawKeyPlan::SetAutoplayEnabled(enabled) => {
-                self.set_live_autoplay_enabled(enabled);
-            }
+            GameplayRawKeyPlan::SetAutoplayMode(mode) => self.set_autoplay_mode(mode),
             GameplayRawKeyPlan::StartOffsetAdjust { key, target } => {
                 let delta = self.start_offset_adjust_hold_key(key, timestamp);
                 match target {

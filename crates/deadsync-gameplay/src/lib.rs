@@ -52,6 +52,8 @@ pub mod song_backgrounds;
 pub mod song_launch;
 pub mod stage_launch;
 pub mod stage_charts;
+mod autoplay_skill;
+pub use autoplay_skill::AutoplaySkill;
 mod spline_coefficients;
 pub use spline_coefficients::*;
 

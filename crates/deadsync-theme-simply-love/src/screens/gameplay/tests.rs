@@ -361,6 +361,7 @@ fn sync_overlay_cache_preserves_text_and_refreshes_on_input_changes() {
     let inputs = [
         SyncOverlayTextInput {
             autoplay_enabled: false,
+            autoplay_realistic: false,
             replay_status: None,
             timing_tick_status: None,
             autosync_status: None,
@@ -371,6 +372,7 @@ fn sync_overlay_cache_preserves_text_and_refreshes_on_input_changes() {
         },
         SyncOverlayTextInput {
             autoplay_enabled: true,
+            autoplay_realistic: false,
             replay_status: None,
             timing_tick_status: None,
             autosync_status: None,
@@ -381,6 +383,18 @@ fn sync_overlay_cache_preserves_text_and_refreshes_on_input_changes() {
         },
         SyncOverlayTextInput {
             autoplay_enabled: true,
+            autoplay_realistic: true,
+            replay_status: None,
+            timing_tick_status: None,
+            autosync_status: None,
+            initial_global_offset: 0.0,
+            global_offset: 0.0,
+            initial_song_offset: 0.0,
+            song_offset: 0.0,
+        },
+        SyncOverlayTextInput {
+            autoplay_enabled: true,
+            autoplay_realistic: false,
             replay_status: Some(&replay_status),
             timing_tick_status: Some("Assist Tick"),
             autosync_status: Some("AutoSync Song"),
@@ -419,6 +433,7 @@ fn sync_overlay_cache_preserves_text_and_refreshes_on_input_changes() {
 fn idle_sync_overlay_bypasses_cache_without_changing_output() {
     let input = SyncOverlayTextInput {
         autoplay_enabled: false,
+        autoplay_realistic: false,
         replay_status: None,
         timing_tick_status: None,
         autosync_status: None,

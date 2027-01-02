@@ -12,7 +12,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 use sync::{Hold, Start};
 
-mod practice;
 mod sync;
 
 struct Link {
@@ -41,7 +40,6 @@ pub(crate) struct Runtime {
     scores: [Option<LiveScore>; 2],
     song_length_ms: u32,
     practice: bool,
-    practice_seed: u64,
 }
 
 fn random_id() -> String {
@@ -91,7 +89,9 @@ fn live_score(game: &GameplayCoreState, player: usize, done: bool) -> LiveScore 
         game.participant_display_itg_score_percent(player) * 100.0,
         runtime.combo,
         runtime.life,
-        runtime.fail_time.is_some() || game.player_score_is_blocked(player),
+        // Autoplay ends every song as failed, so that nothing is saved.
+        runtime.fail_time.is_some()
+            || (game.player_score_is_blocked(player) && !game.autoplay_used()),
         done,
     )
 }
@@ -125,7 +125,6 @@ impl Runtime {
             scores: [None; 2],
             song_length_ms: 0,
             practice,
-            practice_seed: 0,
         }
     }
 
@@ -279,7 +278,6 @@ impl Runtime {
             return false;
         }
         self.song_length_ms = (seconds.max(0.0) * 1000.0) as u32;
-        self.practice_seed = deadlib_random::random_u64();
         self.board.start_song(self.song_length_ms);
         self.playing = true;
         self.scores = [None; 2];
@@ -328,12 +326,10 @@ impl Runtime {
             let side = deadsync_profile::player_side_index(profile_side(
                 game.runtime_player_side(player),
             ));
-            let score = if self.practice && game.autoplay_used() {
-                practice::score(
-                    game.display_scored_ex_score_data(player, game.player_blue_window_ms(player)),
-                    song_ms as f32 / self.song_length_ms.max(1) as f32,
-                    self.practice_seed ^ side as u64,
-                )
+            // Only a practice cabinet's autoplay counts. Elsewhere the score
+            // stays where it was.
+            let score = if game.autoplay_used() && !self.practice {
+                self.scores[side].unwrap_or_default()
             } else {
                 live_score(game, player, false)
             };

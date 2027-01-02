@@ -1558,13 +1558,19 @@ pub const fn autoplay_cursor_for_enable(
 pub struct GameplayAutoplayRuntimeState {
     rng: TurnRng,
     cursors: [usize; MAX_PLAYERS],
+    /// Set while autoplay is the realistic kind.
+    pub skill: Option<AutoplaySkill>,
 }
 
 impl GameplayAutoplayRuntimeState {
     #[inline(always)]
     #[must_use]
     pub const fn from_rng_and_cursors(rng: TurnRng, cursors: [usize; MAX_PLAYERS]) -> Self {
-        Self { rng, cursors }
+        Self {
+            rng,
+            cursors,
+            skill: None,
+        }
     }
 
     #[inline(always)]

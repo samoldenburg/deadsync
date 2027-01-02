@@ -1475,6 +1475,26 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn realistic_autoplay_scores_its_own_offsets_but_saves_nothing() {
+        let mut state = regression_state();
+        state.set_autoplay_mode(GameplayAutoplayMode::Realistic);
+        let note = &state.chart_runtime.notes[0];
+        let (row, head) = (note.row_index, state.chart_runtime.note_time_cache_ns[0]);
+        let profile = &state.timing_runtime.player_judgment_timing[0].profile_music_ns;
+        let skill = state.control.autoplay_runtime.skill.expect("a skill");
+        let offset = skill.offset_music_ns(0, row, profile).expect("a step");
+        state.run_autoplay(head + 1_000_000);
+        let judgment = state.chart_runtime.notes[0].result.expect("a judged step");
+        assert_eq!(judgment.time_error_music_ns, offset);
+        assert!(!state.autoplay_blocks_scoring());
+        assert!(state.autoplay_used());
+
+        state.set_autoplay_mode(GameplayAutoplayMode::Perfect);
+        assert!(state.autoplay_blocks_scoring());
+        assert!(state.control.autoplay_runtime.skill.is_none());
+    }
+
+    #[test]
     fn attack_flags_use_gameplay_wall_delta() {
         let mut state = regression_state();
         state.attacks_mut().mask_windows[0].push(

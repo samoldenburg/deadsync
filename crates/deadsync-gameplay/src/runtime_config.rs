@@ -116,7 +116,7 @@ pub const fn gameplay_raw_key_plan(
     autosync_mode: AutosyncMode,
     course_active: bool,
     tick_mode: GameplayTimingTickMode,
-    autoplay_enabled: bool,
+    autoplay_mode: GameplayAutoplayMode,
 ) -> GameplayRawKeyPlan {
     if !pressed {
         return match input {
@@ -136,7 +136,9 @@ pub const fn gameplay_raw_key_plan(
         GameplayRawKeyInput::TimingTick => {
             GameplayRawKeyPlan::SetTimingTickMode(next_timing_tick_mode(tick_mode))
         }
-        GameplayRawKeyInput::Autoplay => GameplayRawKeyPlan::SetAutoplayEnabled(!autoplay_enabled),
+        GameplayRawKeyInput::Autoplay => {
+            GameplayRawKeyPlan::SetAutoplayMode(next_autoplay_mode(autoplay_mode))
+        }
         GameplayRawKeyInput::OffsetAdjust(key) => {
             let target = offset_adjust_target(shift_held, course_active);
             GameplayRawKeyPlan::StartOffsetAdjust { key, target }

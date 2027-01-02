@@ -413,6 +413,7 @@ pub(super) fn sync_offset_overlay_message(state: &impl GameplayScreenView) -> Op
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct SyncOverlayTextKey {
     pub(super) autoplay_enabled: bool,
+    pub(super) autoplay_realistic: bool,
     pub(super) timing_tick_status: Option<&'static str>,
     pub(super) autosync_status: Option<&'static str>,
     pub(super) initial_global_offset_bits: u32,
@@ -424,6 +425,7 @@ pub(super) struct SyncOverlayTextKey {
 #[derive(Clone, Copy)]
 pub(super) struct SyncOverlayTextInput<'a> {
     pub(super) autoplay_enabled: bool,
+    pub(super) autoplay_realistic: bool,
     pub(super) replay_status: Option<&'a Arc<str>>,
     pub(super) timing_tick_status: Option<&'static str>,
     pub(super) autosync_status: Option<&'static str>,
@@ -446,6 +448,7 @@ impl SyncOverlayTextInput<'_> {
     pub(super) fn key(self) -> SyncOverlayTextKey {
         SyncOverlayTextKey {
             autoplay_enabled: self.autoplay_enabled,
+            autoplay_realistic: self.autoplay_realistic,
             timing_tick_status: self.timing_tick_status,
             autosync_status: self.autosync_status,
             initial_global_offset_bits: quantize_offset_seconds(self.initial_global_offset)
@@ -488,6 +491,8 @@ impl SyncOverlayTextCache {
     }
 }
 
+const REALISTIC_AUTOPLAY: &str = "AutoPlay (Realistic)";
+
 pub(super) fn autoplay_overlay_text() -> Arc<str> {
     static AUTOPLAY: OnceLock<Arc<str>> = OnceLock::new();
     Arc::clone(AUTOPLAY.get_or_init(|| Arc::from("AutoPlay")))
@@ -504,7 +509,11 @@ pub(super) fn compose_sync_overlay_text(input: SyncOverlayTextInput<'_>) -> Opti
         input.song_offset,
     );
     if input.autoplay_enabled {
-        let line = input.replay_status.map(AsRef::as_ref).unwrap_or("AutoPlay");
+        let line = input.replay_status.map(AsRef::as_ref).unwrap_or(if input.autoplay_realistic {
+            REALISTIC_AUTOPLAY
+        } else {
+            "AutoPlay"
+        });
         lines[line_count] = line;
         line_count += 1;
         total_len += line.len();
@@ -527,7 +536,7 @@ pub(super) fn compose_sync_overlay_text(input: SyncOverlayTextInput<'_>) -> Opti
     if line_count == 0 {
         return None;
     }
-    if line_count == 1 && input.autoplay_enabled {
+    if line_count == 1 && input.autoplay_enabled && !input.autoplay_realistic {
         let text = input
             .replay_status
             .map(Arc::clone)
@@ -558,6 +567,8 @@ pub(super) fn resolve_sync_overlay_text(
 pub(super) fn sync_overlay_text(state: &impl GameplayScreenView) -> Option<(Arc<str>, usize)> {
     let input = SyncOverlayTextInput {
         autoplay_enabled: state.autoplay_enabled(),
+        autoplay_realistic: state.autoplay_mode()
+            == deadsync_gameplay::GameplayAutoplayMode::Realistic,
         replay_status: state.presentation().replay_status_text.as_ref(),
         timing_tick_status: state.timing_tick_status_line(),
         autosync_status: autosync_mode_status_line(state.autosync_mode()),

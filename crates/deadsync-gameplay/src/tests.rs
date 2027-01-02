@@ -11510,7 +11510,7 @@ mod tests {
                 AutosyncMode::Off,
                 false,
                 GameplayTimingTickMode::Off,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::Restart
         );
@@ -11524,7 +11524,7 @@ mod tests {
                 AutosyncMode::Off,
                 false,
                 GameplayTimingTickMode::Off,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::None
         );
@@ -11538,7 +11538,7 @@ mod tests {
                 AutosyncMode::Off,
                 false,
                 GameplayTimingTickMode::Off,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::Reload
         );
@@ -11552,7 +11552,7 @@ mod tests {
                 AutosyncMode::Off,
                 true,
                 GameplayTimingTickMode::Off,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::SetAutosyncMode(AutosyncMode::Machine)
         );
@@ -11566,7 +11566,7 @@ mod tests {
                 AutosyncMode::Off,
                 false,
                 GameplayTimingTickMode::Assist,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::SetTimingTickMode(GameplayTimingTickMode::Hit)
         );
@@ -11580,10 +11580,19 @@ mod tests {
                 AutosyncMode::Off,
                 false,
                 GameplayTimingTickMode::Off,
-                true,
+                GameplayAutoplayMode::Realistic,
             ),
-            GameplayRawKeyPlan::SetAutoplayEnabled(false)
+            GameplayRawKeyPlan::SetAutoplayMode(GameplayAutoplayMode::Off)
         );
+    }
+
+    #[test]
+    fn autoplay_key_goes_through_both_kinds_and_back() {
+        let perfect = next_autoplay_mode(GameplayAutoplayMode::Off);
+        assert_eq!(perfect, GameplayAutoplayMode::Perfect);
+        let realistic = next_autoplay_mode(perfect);
+        assert_eq!(realistic, GameplayAutoplayMode::Realistic);
+        assert_eq!(next_autoplay_mode(realistic), GameplayAutoplayMode::Off);
     }
 
     #[test]
@@ -11597,7 +11606,7 @@ mod tests {
             RawKeyAction::Reload
         );
         assert_eq!(
-            gameplay_raw_key_action_for_plan(GameplayRawKeyPlan::SetAutoplayEnabled(true)),
+            gameplay_raw_key_action_for_plan(GameplayRawKeyPlan::SetAutoplayMode(GameplayAutoplayMode::Perfect)),
             RawKeyAction::None
         );
         assert_eq!(
@@ -11618,7 +11627,7 @@ mod tests {
                 AutosyncMode::Off,
                 false,
                 GameplayTimingTickMode::Off,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::ClearOffsetAdjust(GameplayOffsetAdjustKey::Decrease)
         );
@@ -11632,7 +11641,7 @@ mod tests {
                 AutosyncMode::Off,
                 true,
                 GameplayTimingTickMode::Off,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::StartOffsetAdjust {
                 key: GameplayOffsetAdjustKey::Increase,
@@ -11649,7 +11658,7 @@ mod tests {
                 AutosyncMode::Off,
                 false,
                 GameplayTimingTickMode::Off,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::StartOffsetAdjust {
                 key: GameplayOffsetAdjustKey::Increase,
@@ -11666,7 +11675,7 @@ mod tests {
                 AutosyncMode::Off,
                 true,
                 GameplayTimingTickMode::Off,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::StartOffsetAdjust {
                 key: GameplayOffsetAdjustKey::Increase,
@@ -11683,7 +11692,7 @@ mod tests {
                 AutosyncMode::Off,
                 false,
                 GameplayTimingTickMode::Off,
-                false,
+                GameplayAutoplayMode::Off,
             ),
             GameplayRawKeyPlan::None
         );

@@ -762,3 +762,30 @@ fn pad_stick_negative_pump_roll_does_not_refill_before_its_actual_head() {
     assert_eq!(active.life, PUMP_INITIAL_HOLD_LIFE);
     assert_eq!(active.last_update_time_ns, now);
 }
+
+#[test]
+fn realistic_autoplay_mistakes_become_real_judgments() {
+    use crate::autoplay_skill::Slip;
+    let notes = (1..=4).map(|beat| pad_stick_note(48 * beat, NoteType::Tap)).collect();
+    let mut state = pad_stick_state(0.0, GameplayInputPlayStyle::Single, notes);
+    state.set_autoplay_mode(GameplayAutoplayMode::Realistic);
+    let rows: [usize; 3] = std::array::from_fn(|note| state.chart_runtime.notes[note].row_index);
+    let skill = state.control.autoplay_runtime.skill.as_mut().unwrap();
+    skill.slips[0][0] = Some((rows[0], Slip::Miss));
+    skill.slips[0][1] = Some((rows[1], Slip::Great));
+    skill.slips[0][2] = Some((rows[2], Slip::Excellent));
+    let mut now = 0;
+    while now < state.chart_runtime.note_time_cache_ns[3] + 300_000_000 {
+        state.run_autoplay(now);
+        pad_stick_post_frame(&mut state, now - 8_000_000, now);
+        now += 8_000_000;
+    }
+    let grades: Vec<_> = state.chart_runtime.notes[..3]
+        .iter()
+        .map(|note| note.result.expect("a judged step").grade)
+        .collect();
+    assert_eq!(
+        grades,
+        [JudgeGrade::Miss, JudgeGrade::Great, JudgeGrade::Excellent]
+    );
+}

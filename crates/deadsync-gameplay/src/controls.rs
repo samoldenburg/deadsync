@@ -18,6 +18,26 @@ pub const fn next_timing_tick_mode(mode: GameplayTimingTickMode) -> GameplayTimi
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GameplayAutoplayMode {
+    #[default]
+    Off,
+    /// Every step is a fantastic, and nothing is scored.
+    Perfect,
+    /// Plays like a strong player, and is scored but never saved.
+    Realistic,
+}
+
+#[inline(always)]
+#[must_use]
+pub const fn next_autoplay_mode(mode: GameplayAutoplayMode) -> GameplayAutoplayMode {
+    match mode {
+        GameplayAutoplayMode::Off => GameplayAutoplayMode::Perfect,
+        GameplayAutoplayMode::Perfect => GameplayAutoplayMode::Realistic,
+        GameplayAutoplayMode::Realistic => GameplayAutoplayMode::Off,
+    }
+}
+
 #[inline(always)]
 #[must_use]
 pub const fn timing_tick_mode_status_line(mode: GameplayTimingTickMode) -> Option<&'static str> {
@@ -93,7 +113,7 @@ pub enum GameplayRawKeyPlan {
     Reload,
     SetAutosyncMode(AutosyncMode),
     SetTimingTickMode(GameplayTimingTickMode),
-    SetAutoplayEnabled(bool),
+    SetAutoplayMode(GameplayAutoplayMode),
     StartOffsetAdjust {
         key: GameplayOffsetAdjustKey,
         target: GameplayOffsetAdjustTarget,
