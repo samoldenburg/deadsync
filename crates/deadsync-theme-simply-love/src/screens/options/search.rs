@@ -214,6 +214,7 @@ pub(super) fn can_open(state: &State) -> bool {
         && matches!(state.submenu_transition, SubmenuTransition::None)
         && state.reload_ui.is_none()
         && state.twitch_channel_entry.is_none()
+        && state.showdown_entry.is_none()
         && matches!(state.judgment_palette_overlay, JudgmentPaletteOverlayState::Hidden)
         && matches!(state.download_packs_overlay, DownloadPacksOverlayState::Hidden)
         && matches!(state.pack_sync_overlay, shared_pack_sync::OverlayState::Hidden)

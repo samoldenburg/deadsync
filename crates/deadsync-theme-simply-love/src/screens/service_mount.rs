@@ -929,6 +929,7 @@ impl ThemeSystemOptions for SimplyLoveTheme {
     type OptionsReplayGainEvent = ApplyReplayGainEvent;
     type OptionsSyncEvent = crate::SimplyLoveSyncEvent;
     type OptionsRequestlineStatus = RequestlineStatus;
+    type OptionsShowdownSettings = deadsync_config::showdown::Settings;
     type OptionsStepManiaOnlineSnapshot = StepManiaOnlineSnapshot;
 
     fn init_options(view: OptionsInitView) -> Self::OptionsState {
@@ -1038,6 +1039,14 @@ impl ThemeSystemOptions for SimplyLoveTheme {
         status: RequestlineStatus,
     ) {
         options::sync_requestline_status(state, status);
+    }
+
+    fn sync_options_showdown(
+        state: &mut Self::OptionsState,
+        settings: &deadsync_config::showdown::Settings,
+        status: deadsync_score::showdown::Status,
+    ) {
+        options::sync_showdown(state, settings, status);
     }
 
     fn sync_options_stepmaniaonline(

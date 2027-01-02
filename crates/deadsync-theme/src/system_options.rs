@@ -254,6 +254,7 @@ pub trait ThemeSystemOptions: ThemeTransitions {
     type OptionsReplayGainEvent;
     type OptionsSyncEvent;
     type OptionsRequestlineStatus;
+    type OptionsShowdownSettings;
     type OptionsStepManiaOnlineSnapshot;
 
     fn init_options(
@@ -314,6 +315,11 @@ pub trait ThemeSystemOptions: ThemeTransitions {
     fn sync_options_requestline_status(
         state: &mut Self::OptionsState,
         status: Self::OptionsRequestlineStatus,
+    );
+    fn sync_options_showdown(
+        state: &mut Self::OptionsState,
+        settings: &Self::OptionsShowdownSettings,
+        status: deadsync_score::showdown::Status,
     );
     fn sync_options_stepmaniaonline(
         state: &mut Self::OptionsState,

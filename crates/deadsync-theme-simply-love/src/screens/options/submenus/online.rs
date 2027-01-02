@@ -247,6 +247,33 @@ pub(in crate::screens::options) const ARROWCLOUD_OPTIONS_ROWS: &[SubRow] = &[
         ],
         inline: false,
     },
+    SubRow {
+        id: SubRowId::ShowdownEnabled,
+        label: lookup_key("OptionsShowdown", "EnableShowdown"),
+        choices: &[
+            localized_choice("Common", "No"),
+            localized_choice("Common", "Yes"),
+        ],
+        inline: true,
+    },
+    SubRow {
+        id: SubRowId::ShowdownAddress,
+        label: lookup_key("OptionsShowdown", "Address"),
+        choices: &[],
+        inline: false,
+    },
+    SubRow {
+        id: SubRowId::ShowdownKey,
+        label: lookup_key("OptionsShowdown", "Key"),
+        choices: &[],
+        inline: false,
+    },
+    SubRow {
+        id: SubRowId::ShowdownStatus,
+        label: lookup_key("OptionsShowdown", "Status"),
+        choices: &[],
+        inline: false,
+    },
 ];
 
 pub(in crate::screens::options) const ONLINE_SCORING_OPTIONS_ROWS: &[SubRow] = &[
@@ -489,6 +516,38 @@ pub(in crate::screens::options) const ARROWCLOUD_OPTIONS_ITEMS: &[Item] = &[
         help: &[HelpEntry::Paragraph(lookup_key(
             "OptionsRequestlineHelp",
             "PopupCornerHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcShowdown,
+        name: lookup_key("OptionsShowdown", "EnableShowdown"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsShowdown",
+            "EnableShowdownHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcShowdownAddress,
+        name: lookup_key("OptionsShowdown", "Address"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsShowdown",
+            "AddressHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcShowdownKey,
+        name: lookup_key("OptionsShowdown", "Key"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsShowdown",
+            "KeyHelp",
+        ))],
+    },
+    Item {
+        id: ItemId::AcShowdownStatus,
+        name: lookup_key("OptionsShowdown", "Status"),
+        help: &[HelpEntry::Paragraph(lookup_key(
+            "OptionsShowdown",
+            "StatusHelp",
         ))],
     },
     Item {

@@ -253,6 +253,12 @@ pub(in crate::screens::options) fn activate_current_selection(
                 begin_twitch_channel_entry(state);
                 return ThemeEffect::None;
             }
+            if kind == SubmenuKind::ArrowCloud
+                && let Some(idx) = submenu_visible_row_to_actual(state, kind, selected_row)
+                && begin_showdown_entry(state, ARROWCLOUD_OPTIONS_ROWS[idx].id)
+            {
+                return ThemeEffect::None;
+            }
             if matches!(kind, SubmenuKind::Input) {
                 let rows = submenu_rows(kind);
                 let Some(row_idx) = submenu_visible_row_to_actual(state, kind, selected_row) else {

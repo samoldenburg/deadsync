@@ -2,6 +2,7 @@ use crate::act;
 use crate::fonts::machine_font_key;
 use crate::i18n;
 use crate::i18n::{tr, tr_fmt};
+use deadsync_score::showdown::Status as ShowdownStatus;
 use deadsync_theme::FontRole;
 use deadsync_theme::{ThemeInputResult, TransitionState, UiCue};
 use deadsync_theme::main_menu::{MainMenuFrame, MainMenuItem, MainMenuPhase, ThemeMainMenu, main_menu_items};
@@ -11,6 +12,7 @@ use crate::screens::Screen;
 use crate::screens::components::menu::logo::{self, LogoParams};
 use crate::screens::components::shared::{screen_bar, transitions, visual_style_bg};
 use crate::screens::input as screen_input;
+use crate::screens::components::shared::showdown_status;
 use crate::views::{
     MainMenuArrowCloudError, MainMenuArrowCloudStatus, MainMenuGrooveError, MainMenuGrooveStatus,
     MainMenuRuntimeView,
@@ -202,6 +204,7 @@ pub struct State {
     local_ip_text_cache: RefCell<Option<(Arc<str>, Arc<str>)>>,
     groovestats_text_cache: RefCell<Option<StatusTextCache<MainMenuGrooveStatus, 3>>>,
     arrowcloud_text_cache: RefCell<Option<StatusTextCache<MainMenuArrowCloudStatus, 1>>>,
+    showdown_text_cache: RefCell<Option<StatusTextCache<ShowdownStatus, 1>>>,
     credit_text_cache: RefCell<Option<(u32, Arc<str>)>>,
     menu_lr_chord: screen_input::MenuLrChordTracker,
     menu_lr_undo: [i8; 2],
@@ -305,6 +308,7 @@ pub fn init() -> State {
         local_ip_text_cache: RefCell::new(None),
         groovestats_text_cache: RefCell::new(None),
         arrowcloud_text_cache: RefCell::new(None),
+        showdown_text_cache: RefCell::new(None),
         credit_text_cache: RefCell::new(None),
         menu_lr_chord: screen_input::MenuLrChordTracker::default(),
         menu_lr_undo: [0; 2],
@@ -552,6 +556,7 @@ pub fn clear_render_cache(state: &State) {
     *state.local_ip_text_cache.borrow_mut() = None;
     *state.groovestats_text_cache.borrow_mut() = None;
     *state.arrowcloud_text_cache.borrow_mut() = None;
+    *state.showdown_text_cache.borrow_mut() = None;
 }
 
 fn sync_i18n_cache(state: &State) {
@@ -727,6 +732,29 @@ fn arrowcloud_text(state: &State) -> Option<StatusTextCache<MainMenuArrowCloudSt
     }
     let cache = build_arrowcloud_text(key)?;
     *state.arrowcloud_text_cache.borrow_mut() = Some(cache.clone());
+    Some(cache)
+}
+
+fn showdown_text(state: &State) -> Option<StatusTextCache<ShowdownStatus, 1>> {
+    let key = &state.runtime_view.showdown;
+    let main = match key {
+        ShowdownStatus::Off => return None,
+        ShowdownStatus::Connecting => "ShowdownPending",
+        ShowdownStatus::Connected { .. } => "ShowdownConnected",
+        _ => "ShowdownDisabled",
+    };
+    if let Some(cache) = state.showdown_text_cache.borrow().as_ref()
+        && cache.key == *key
+    {
+        return Some(cache.clone());
+    }
+    let cache = StatusTextCache {
+        key: key.clone(),
+        main: tr("Menu", main),
+        lines: [Some(showdown_status::status_label(key))],
+        line_count: 1,
+    };
+    *state.showdown_text_cache.borrow_mut() = Some(cache.clone());
     Some(cache)
 }
 
@@ -1025,6 +1053,37 @@ pub fn push_actors(
             }
         }
         status_next_y = (STATUS_LINE_HEIGHT * (ac_text.line_count as f32 + 1.0))
+            .mul_add(STATUS_ZOOM, status_next_y + STATUS_BLOCK_GAP);
+    }
+
+    // --- Showdown Info Pane ---
+    if let Some(sd_text) = showdown_text(state) {
+        actors.push(status_text_actor(
+            sd_text.main.clone(),
+            0.0,
+            STATUS_BASE_X,
+            status_next_y,
+            STATUS_ZOOM,
+            status_alpha,
+            secondary_shadow,
+            TextAlign::Left,
+        ));
+        for line_idx in 0..sd_text.line_count {
+            if let Some(text) = sd_text.lines[line_idx].as_ref() {
+                actors.push(status_text_actor(
+                    text.clone(),
+                    0.0,
+                    STATUS_BASE_X,
+                    (STATUS_LINE_HEIGHT * (line_idx as f32 + 1.0))
+                        .mul_add(STATUS_ZOOM, status_next_y),
+                    STATUS_ZOOM,
+                    status_alpha,
+                    secondary_shadow,
+                    TextAlign::Left,
+                ));
+            }
+        }
+        status_next_y = (STATUS_LINE_HEIGHT * (sd_text.line_count as f32 + 1.0))
             .mul_add(STATUS_ZOOM, status_next_y + STATUS_BLOCK_GAP);
     }
 

@@ -1212,6 +1212,10 @@ pub(in crate::screens::options) fn apply_submenu_choice_delta(
             queue_online_reinitialize(state);
         }
         action = Some(effect);
+    } else if matches!(kind, SubmenuKind::ArrowCloud)
+        && rows[row_index].id == SubRowId::ShowdownEnabled
+    {
+        action = Some(set_showdown_enabled(state, yes_no_from_choice(new_index)));
     } else if matches!(kind, SubmenuKind::ArrowCloud) {
         let row = &rows[row_index];
         let enabled = yes_no_from_choice(new_index);

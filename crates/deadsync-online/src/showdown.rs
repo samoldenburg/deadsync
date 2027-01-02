@@ -6,7 +6,9 @@ use crate::{network, requestline};
 use deadlib_log::{debug, info, warn};
 use deadlib_net::websocket::{self, Limits, Message, Socket};
 use deadlib_os::host_time::now_nanos;
-use deadsync_score::showdown::{Frame, Incoming, LiveScore, Match, Outgoing, ServerClock};
+use deadsync_score::showdown::{
+    Frame, Incoming, LiveScore, Match, Outgoing, ServerClock, Status,
+};
 use std::io::{self, ErrorKind};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +61,8 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Update {
     Connected(bool),
+    /// Could not connect; it keeps trying.
+    Refused(Status),
     Match(Match),
     Frame(Frame),
     /// Add this to the host clock to get the server's, in nanoseconds.
@@ -251,26 +255,27 @@ impl Stage {
 
     /// Trades the key for a ticket, good for one connection. As with
     /// Requestline, a key that lasts never goes into a websocket's URL.
-    fn socket_url(&self) -> Result<String, String> {
+    fn socket_url(&self) -> Result<String, (Status, String)> {
+        let unreachable = |error: String| (Status::Unreachable, error);
         let bearer = format!("Bearer {}", self.key.as_deref().unwrap_or_default());
         let response = network::get_agent()
             .post(&self.ticket_url)
             .header("Authorization", &bearer)
             .http_status_as_error(false)
             .send([])
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| unreachable(error.to_string()))?;
         let status = response.status().as_u16();
         let body = network::read_text_body_or_empty(response);
         match status {
             200 => requestline::decode_ticket(&body)
                 .map(|ticket| requestline::socket_url(&ticket))
-                .map_err(|error| error.to_string()),
-            401 => Err("the stage does not accept this key".into()),
-            404 => Err("there is no such stage".into()),
-            _ => Err(format!(
+                .map_err(|error| unreachable(error.to_string())),
+            401 => Err((Status::BadKey, "the stage does not accept this key".into())),
+            404 => Err((Status::NoStage, "there is no such stage".into())),
+            _ => Err(unreachable(format!(
                 "the ticket call answered {status}: {}",
                 network::log_body_snippet(&body)
-            )),
+            ))),
         }
     }
 }
@@ -291,7 +296,10 @@ pub fn run(
     let mut session = Session::default();
     let mut warned = false;
     while !cancel.load(Ordering::Acquire) {
-        match stage.socket_url().and_then(|url| connect(&url)) {
+        let opened = stage
+            .socket_url()
+            .and_then(|url| connect(&url).map_err(|error| (Status::Unreachable, error)));
+        match opened {
             Ok(mut socket) => {
                 warned = false;
                 let stop = serve(&mut socket, &hello, &mut session, commands, cancel, publish);
@@ -302,11 +310,12 @@ pub fn run(
                 }
                 info!("Showdown connection lost; reconnecting.");
             }
-            Err(error) if !warned => {
-                warned = true;
-                warn!("Could not connect to Showdown: {error}");
+            Err((status, error)) => {
+                if !std::mem::replace(&mut warned, true) {
+                    warn!("Could not connect to Showdown: {error}");
+                }
+                publish(Update::Refused(status));
             }
-            Err(_) => {}
         }
         let retry_at = Instant::now() + RETRY_EVERY;
         while let Some(left) = retry_at.checked_duration_since(Instant::now()) {

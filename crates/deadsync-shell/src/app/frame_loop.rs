@@ -351,6 +351,7 @@ impl App {
             self.sync_options_song_packs();
             self.sync_options_stepmaniaonline();
             self.sync_options_requestline();
+            self.sync_options_showdown();
         }
         if work_caps & frame_work::CONTENT_BROWSER_VIEW != 0 {
             self.sync_content_browser_stepmaniaonline();

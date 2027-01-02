@@ -449,6 +449,16 @@ impl App {
             .sync_requestline_status(self.requestline.status().clone());
     }
 
+    pub(super) fn sync_options_showdown(&mut self) {
+        if self.state.screens.current_screen != CurrentScreen::Options {
+            return;
+        }
+        self.state
+            .screens
+            .options_state
+            .sync_showdown(self.showdown.settings(), self.showdown.status());
+    }
+
     pub(super) fn sync_options_stepmaniaonline(&mut self) {
         if self.state.screens.current_screen != CurrentScreen::Options {
             return;

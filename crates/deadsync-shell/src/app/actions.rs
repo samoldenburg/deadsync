@@ -900,6 +900,10 @@ impl App {
                     deadsync_online::srpg_shop::runtime_purchase(shop_id, item_id, type_id);
                     Vec::new()
                 }
+                RuntimeRequest::Online(OnlineRequest::Showdown(settings)) => {
+                    self.showdown.configure(settings);
+                    Vec::new()
+                }
                 RuntimeRequest::Online(OnlineRequest::Requestline(request)) => {
                     match request {
                         RequestlineRequest::SetOpen { open } => {

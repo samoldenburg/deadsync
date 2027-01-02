@@ -212,10 +212,12 @@ pub(super) fn submenu_visible_row_indices(
     match kind {
         SubmenuKind::ArrowCloud => {
             // With Requestline off only its switch shows. Sound timing only
-            // matters with a sound, the corner only with a popup.
+            // matters with a sound, the corner only with a popup. Showdown's
+            // rows follow its own switch.
             let choices = &state.sub[SubmenuKind::ArrowCloud].choice_indices;
             let choice = |id| get_choice_by_id(choices, ARROWCLOUD_OPTIONS_ROWS, id);
             let requestline = choice(SubRowId::RequestlineEnabled).is_some_and(yes_no_from_choice);
+            let showdown = choice(SubRowId::ShowdownEnabled).is_some_and(yes_no_from_choice);
             let sound = choice(SubRowId::RequestlineSound)
                 .is_some_and(|index| requestline_sound_from_index(index) != RequestlineSound::Off);
             let popup = choice(SubRowId::RequestlinePopupIcon).is_some_and(|index| {
@@ -229,6 +231,13 @@ pub(super) fn submenu_visible_row_indices(
                     | SubRowId::RequestlineSound
                     | SubRowId::RequestlinePopupIcon
                         if !requestline =>
+                    {
+                        None
+                    }
+                    SubRowId::ShowdownAddress
+                    | SubRowId::ShowdownKey
+                    | SubRowId::ShowdownStatus
+                        if !showdown =>
                     {
                         None
                     }

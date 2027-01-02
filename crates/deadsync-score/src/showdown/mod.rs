@@ -16,6 +16,23 @@ pub use wire::{Incoming, Outgoing};
 
 use deadsync_rules::judgment::{ExScoreData, ex_score_percent, predictive_ex_score_percents};
 
+/// How this cabinet stands with its stage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    Off,
+    /// On, but no stage was entered.
+    NoAddress,
+    /// The address doesn't name a stage.
+    BadAddress,
+    Connecting,
+    /// On the stage, in the match with this code.
+    Connected { code: String },
+    BadKey,
+    NoStage,
+    Unreachable,
+}
+
 /// 100.00%.
 pub const FULL: u32 = 10_000;
 

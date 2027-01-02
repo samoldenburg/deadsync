@@ -210,6 +210,7 @@ pub enum OnlineRequest {
         type_id: u8,
     },
     Requestline(RequestlineRequest),
+    Showdown(deadsync_config::showdown::Settings),
     FetchGrade(String),
 }
 

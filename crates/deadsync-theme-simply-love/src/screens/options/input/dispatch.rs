@@ -53,6 +53,9 @@ pub(in crate::screens::options) fn handle_input_impl(
     if let Some(effect) = handle_twitch_channel_input(state, ev) {
         return effect;
     }
+    if let Some(effect) = handle_showdown_input(state, ev) {
+        return effect;
+    }
     if let Some(effect) = handle_judgment_palette_input(state, ev) {
         return effect;
     }

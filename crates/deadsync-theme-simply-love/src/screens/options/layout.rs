@@ -99,6 +99,13 @@ fn collect_row_choices<T: ChoiceText>(
     {
         return vec![T::shared(requestline_status_text(state))];
     }
+    if kind == SubmenuKind::ArrowCloud
+        && let Some(text) = rows
+            .get(row_idx)
+            .and_then(|row| showdown_row_text(state, row.id))
+    {
+        return vec![T::shared(text)];
+    }
     if let Some(row) = rows.get(row_idx)
         && matches!(kind, SubmenuKind::Gameplay)
         && row.id == SubRowId::DefaultJudgmentPalette

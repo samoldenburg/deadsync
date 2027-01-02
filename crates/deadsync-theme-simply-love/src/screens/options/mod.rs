@@ -92,6 +92,8 @@ mod state;
 use state::*;
 mod requestline;
 use requestline::*;
+mod showdown;
+use showdown::*;
 mod streaming;
 use streaming::*;
 mod visibility;
@@ -129,6 +131,7 @@ use render::*;
 pub use download_packs::sync_stepmaniaonline;
 pub use input::handle_input;
 pub use requestline::sync_requestline_status;
+pub use showdown::sync_showdown;
 pub use layout::clear_submenu_row_layout_cache;
 pub use render::{
     clear_description_layout_cache, clear_render_cache, get_actors, push_actors,
@@ -313,6 +316,9 @@ pub fn handle_raw_key_event(
         return consumed;
     }
     if handle_twitch_channel_key(state, key, text, effects) {
+        return true;
+    }
+    if handle_showdown_key(state, key, text, effects) {
         return true;
     }
     if judgment_palettes::handle_raw_key_event(state, key, text, effects) {

@@ -8,7 +8,9 @@ use deadsync_assets::progress::{ApplyReplayGainEvent, ContentReloadEvent};
 use deadsync_config::app_config::Config;
 use deadsync_config::judgment_palettes::JudgmentPaletteCatalog;
 use deadsync_input::InputEvent;
+use deadsync_config::showdown::Settings as ShowdownSettings;
 use deadsync_online::requestline::Status as RequestlineStatus;
+use deadsync_score::showdown::Status as ShowdownStatus;
 use deadsync_online::stepmaniaonline::Snapshot as StepManiaOnlineSnapshot;
 use deadsync_profile::PlayerOptionsData;
 use deadsync_theme::app_requests::{
@@ -59,6 +61,7 @@ impl InstalledOptions {
                 OptionsReplayGainEvent = ApplyReplayGainEvent,
                 OptionsSyncEvent = SyncEvent,
                 OptionsRequestlineStatus = RequestlineStatus,
+                OptionsShowdownSettings = ShowdownSettings,
                 OptionsStepManiaOnlineSnapshot = StepManiaOnlineSnapshot,
             > + 'static,
         T::OptionsState: 'static,
@@ -175,6 +178,10 @@ impl InstalledOptions {
 
     pub(crate) fn sync_requestline_status(&mut self, status: RequestlineStatus) {
         self.inner.sync_requestline_status(status);
+    }
+
+    pub(crate) fn sync_showdown(&mut self, settings: &ShowdownSettings, status: ShowdownStatus) {
+        self.inner.sync_showdown(settings, status);
     }
 
     pub(crate) fn sync_stepmaniaonline(
@@ -320,6 +327,7 @@ trait OptionsRuntime {
     fn sync_song_packs(&mut self, song_packs: Vec<OptionsSongPackView>);
     fn sync_reload_events(&mut self, events: Vec<ContentReloadEvent>);
     fn sync_requestline_status(&mut self, status: RequestlineStatus);
+    fn sync_showdown(&mut self, settings: &ShowdownSettings, status: ShowdownStatus);
     fn sync_stepmaniaonline(
         &mut self,
         snapshot: Arc<StepManiaOnlineSnapshot>,
@@ -380,6 +388,7 @@ where
             OptionsReplayGainEvent = ApplyReplayGainEvent,
             OptionsSyncEvent = SyncEvent,
             OptionsRequestlineStatus = RequestlineStatus,
+            OptionsShowdownSettings = ShowdownSettings,
             OptionsStepManiaOnlineSnapshot = StepManiaOnlineSnapshot,
         >,
     T::OptionsVisualPolicy: Copy,
@@ -488,6 +497,10 @@ where
 
     fn sync_requestline_status(&mut self, status: RequestlineStatus) {
         T::sync_options_requestline_status(&mut self.state, status);
+    }
+
+    fn sync_showdown(&mut self, settings: &ShowdownSettings, status: ShowdownStatus) {
+        T::sync_options_showdown(&mut self.state, settings, status);
     }
 
     fn sync_stepmaniaonline(

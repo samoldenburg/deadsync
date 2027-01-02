@@ -164,6 +164,7 @@ pub struct MainMenuRuntimeView<Game, CoinMode> {
     pub local_ip: Option<Arc<str>>,
     pub groovestats: MainMenuGrooveStatus,
     pub arrowcloud: MainMenuArrowCloudStatus,
+    pub showdown: deadsync_score::showdown::Status,
     pub smx_conflict: Option<MainMenuSmxConflictView>,
 }
 
@@ -186,6 +187,7 @@ impl<Game: Default, CoinMode: Default> Default for MainMenuRuntimeView<Game, Coi
             local_ip: None,
             groovestats: MainMenuGrooveStatus::default(),
             arrowcloud: MainMenuArrowCloudStatus::default(),
+            showdown: deadsync_score::showdown::Status::default(),
             smx_conflict: None,
         }
     }

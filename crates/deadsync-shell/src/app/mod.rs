@@ -1083,7 +1083,7 @@ impl App {
             heart_rate: crate::heart_rate::Runtime::default(),
             twitch: crate::twitch::Runtime::default(),
             requestline: crate::requestline::Runtime::default(),
-            showdown: crate::showdown::Runtime::new(&dirs),
+            showdown: crate::showdown::Runtime::new(dirs.showdown_path()),
             twitch_chat,
             twitch_chat_sides: None,
             request_toast,

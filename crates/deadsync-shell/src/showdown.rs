@@ -1,11 +1,12 @@
 //! App-lifetime Showdown connection and the board gameplay draws.
 use deadsync_assets::gameplay_stage::GameplayCoreState;
 use deadsync_audio_stream::AudioControl;
-use deadsync_config::dirs::AppDirs;
+use deadsync_config::showdown::Settings;
 use deadsync_gameplay::GameplayInputPlayerSide;
 use deadsync_online::showdown::{self, Command, Stage, Update};
 use deadsync_profile::PlayerSide;
-use deadsync_score::showdown::{Board, FULL, LiveScore, Match, Phase};
+use deadsync_score::showdown::{Board, FULL, LiveScore, Match, Phase, Status};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,7 +22,12 @@ struct Link {
 }
 
 pub(crate) struct Runtime {
+    /// `save/showdown.ini`.
+    path: PathBuf,
+    settings: Settings,
     link: Option<Link>,
+    /// What to say while not connected.
+    offline: Status,
     board: Board,
     state: Option<Match>,
     connected: bool,
@@ -39,7 +45,6 @@ pub(crate) struct Runtime {
     song_ms: u32,
     scores: [Option<LiveScore>; 2],
     song_length_ms: u32,
-    practice: bool,
 }
 
 fn random_id() -> String {
@@ -97,21 +102,36 @@ fn live_score(game: &GameplayCoreState, player: usize, done: bool) -> LiveScore 
 }
 
 impl Runtime {
-    /// Without `save/showdown.ini` nothing here runs.
-    pub(crate) fn new(dirs: &AppDirs) -> Self {
-        let stage = deadsync_config::showdown::load(&dirs.showdown_path());
-        let cabinet = stage
-            .as_ref()
-            .and_then(|stage| stage.cabinet.clone())
+    /// Turned off, nothing here runs.
+    pub(crate) fn new(path: PathBuf) -> Self {
+        let settings = deadsync_config::showdown::load(&path);
+        Self::start(path, settings)
+    }
+
+    fn start(path: PathBuf, settings: Settings) -> Self {
+        let cabinet = settings
+            .cabinet
+            .clone()
             .unwrap_or_else(|| format!("cab-{}", random_id()));
-        let practice = stage.as_ref().is_some_and(|stage| stage.practice);
-        let stage = stage.and_then(|stage| {
-            Stage::new(&stage.address, stage.key)
-                .map_err(|error| deadlib_log::warn!("showdown.ini: {error}"))
-                .ok()
-        });
+        let (stage, offline) = if !settings.enabled {
+            (None, Status::Off)
+        } else if settings.address.is_empty() {
+            (None, Status::NoAddress)
+        } else {
+            let key = Some(settings.key.clone()).filter(|key| !key.is_empty());
+            match Stage::new(&settings.address, key) {
+                Ok(stage) => (Some(stage), Status::Connecting),
+                Err(error) => {
+                    deadlib_log::warn!("Showdown: {error}");
+                    (None, Status::BadAddress)
+                }
+            }
+        };
         Self {
+            path,
+            settings,
             link: stage.and_then(|stage| spawn(stage, cabinet.clone())),
+            offline,
             board: Board::new(cabinet),
             state: None,
             connected: false,
@@ -124,7 +144,32 @@ impl Runtime {
             song_ms: 0,
             scores: [None; 2],
             song_length_ms: 0,
-            practice,
+        }
+    }
+
+    /// From the options menu: saves, and connects again when it has to.
+    pub(crate) fn configure(&mut self, settings: Settings) {
+        if settings == self.settings {
+            return;
+        }
+        if let Err(error) = deadsync_config::showdown::save(&self.path, &settings) {
+            deadlib_log::warn!("Could not save {}: {error}", self.path.display());
+        }
+        self.shutdown();
+        *self = Self::start(std::mem::take(&mut self.path), settings);
+        self.sync_players();
+    }
+
+    pub(crate) const fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        match &self.state {
+            Some(state) if self.connected => Status::Connected {
+                code: state.code.clone(),
+            },
+            _ => self.offline.clone(),
         }
     }
 
@@ -137,10 +182,12 @@ impl Runtime {
             match update {
                 Update::Connected(connected) => {
                     self.connected = connected;
+                    self.offline = Status::Connecting;
                     if let Some(hold) = &mut self.hold {
                         hold.offline = (!connected).then(Instant::now);
                     }
                 }
+                Update::Refused(status) => self.offline = status,
                 Update::Match(state) => {
                     let old = self.state.as_ref();
                     if old.is_some_and(|old| old.code == state.code && old.version > state.version) {
@@ -328,7 +375,7 @@ impl Runtime {
             ));
             // Only a practice cabinet's autoplay counts. Elsewhere the score
             // stays where it was.
-            let score = if game.autoplay_used() && !self.practice {
+            let score = if game.autoplay_used() && !self.settings.practice {
                 self.scores[side].unwrap_or_default()
             } else {
                 live_score(game, player, false)
@@ -373,5 +420,37 @@ impl Runtime {
         if let Some(link) = self.link.take() {
             link.cancel.store(true, Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_the_menu_are_saved_and_used_at_once() {
+        let folder = std::env::temp_dir().join(format!("showdown-runtime-{}", std::process::id()));
+        let path = folder.join("showdown.ini");
+        let mut runtime = Runtime::new(path.clone());
+        assert_eq!(runtime.status(), Status::Off);
+        let set = |runtime: &mut Runtime, enabled, address: &str| {
+            let settings = Settings {
+                enabled,
+                address: address.into(),
+                ..runtime.settings().clone()
+            };
+            runtime.configure(settings.clone());
+            assert_eq!(deadsync_config::showdown::load(&path), settings);
+            runtime.status()
+        };
+        assert_eq!(set(&mut runtime, true, ""), Status::NoAddress);
+        assert_eq!(set(&mut runtime, true, "no-stage"), Status::BadAddress);
+        assert!(runtime.link.is_none());
+        // Nothing listens there.
+        assert_eq!(set(&mut runtime, true, "http://127.0.0.1:9/a"), Status::Connecting);
+        let worker = runtime.link.as_ref().unwrap().cancel.clone();
+        assert_eq!(set(&mut runtime, false, "http://127.0.0.1:9/a"), Status::Off);
+        assert!(worker.load(Ordering::Acquire) && runtime.link.is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

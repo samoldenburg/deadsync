@@ -557,6 +557,34 @@ fn disabled_arrowcloud_pane_is_hidden_but_live_statuses_remain() {
 }
 
 #[test]
+fn showdown_shows_only_while_it_is_on() {
+    let texts = |showdown: ShowdownStatus| {
+        let mut state = init();
+        let view = MainMenuRuntimeView {
+            showdown,
+            ..MainMenuRuntimeView::default()
+        };
+        sync_runtime_view(&mut state, view);
+        get_actors(&state, None, 1.0)
+            .iter()
+            .filter_map(|actor| match actor {
+                Actor::Text { content, .. } => Some(content.as_ref().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let line = |key| tr("Menu", key).to_string();
+    assert!(!texts(ShowdownStatus::Off).iter().any(|text| text.contains("Showdown")));
+    let code = "K7F3A".to_owned();
+    let connected = texts(ShowdownStatus::Connected { code });
+    assert!(connected.contains(&line("ShowdownConnected")));
+    assert!(connected.iter().any(|text| text.contains("K7F3A")));
+    let refused = texts(ShowdownStatus::BadKey);
+    assert!(refused.contains(&line("ShowdownDisabled")));
+    assert!(refused.contains(&tr("OptionsShowdown", "StatusBadKey").to_string()));
+}
+
+#[test]
 fn local_ip_feature_renders_before_groovestats_when_enabled() {
     fn text_index(actors: &[Actor], expected: &str) -> Option<usize> {
         actors.iter().position(|actor| {

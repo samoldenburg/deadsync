@@ -234,6 +234,10 @@ pub enum SubRowId {
     RequestlinePopupIcon,
     RequestlinePopupTiming,
     RequestlinePopupCorner,
+    ShowdownEnabled,
+    ShowdownAddress,
+    ShowdownKey,
+    ShowdownStatus,
     // Online Scoring (launcher)
     GsBsOptions,
     ArrowCloudOptions,

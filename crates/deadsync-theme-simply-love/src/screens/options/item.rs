@@ -280,6 +280,10 @@ pub enum ItemId {
     AcRequestlinePopupIcon,
     AcRequestlinePopupTiming,
     AcRequestlinePopupCorner,
+    AcShowdown,
+    AcShowdownAddress,
+    AcShowdownKey,
+    AcShowdownStatus,
 
     // Online Scoring submenu (launcher)
     OsGsBsOptions,

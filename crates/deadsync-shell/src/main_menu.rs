@@ -53,6 +53,7 @@ const fn groove_status(boogie: bool, status: GrooveStatus) -> MainMenuGrooveStat
     }
 }
 
+/// All but Showdown's status, which its connection knows.
 pub(crate) fn runtime_view(coin_balance: u32) -> MainMenuRuntimeView {
     let (game, coin, allow_shutdown_host, dedicated_three_key_nav, smx_input, show_local_ip) = {
         let config = deadsync_config::runtime::get();
@@ -99,6 +100,7 @@ pub(crate) fn runtime_view(coin_balance: u32) -> MainMenuRuntimeView {
             .flatten(),
         groovestats: groove_status(boogie, deadsync_online::groovestats::runtime_get_status()),
         arrowcloud: arrowcloud_status(deadsync_online::arrowcloud::runtime_get_status()),
+        showdown: Default::default(),
         smx_conflict,
     }
 }

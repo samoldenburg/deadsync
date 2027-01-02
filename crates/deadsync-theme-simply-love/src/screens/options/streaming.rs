@@ -184,19 +184,34 @@ pub(super) fn push_twitch_channel_entry(actors: &mut Vec<Actor>, state: &State) 
     let Some(entry) = &state.twitch_channel_entry else {
         return;
     };
-    let w = screen_width();
-    let h = screen_height();
-    let panel_w = (w - 40.0).min(520.0);
-    actors.push(act!(quad: align(0.0, 0.0): xy(0.0, 0.0): zoomto(w, h): diffuse(0.0, 0.0, 0.0, 0.85): z(1500)));
-    actors.push(act!(quad: align(0.5, 0.5): xy(w * 0.5, h * 0.5): zoomto(panel_w, 180.0): diffuse(0.08, 0.08, 0.12, 1.0): z(1501)));
-    actors.push(act!(text: align(0.5, 0.5): xy(w * 0.5, h * 0.5 - 60.0): font("miso"): settext(tr("OptionsStreaming", "ChannelTitle")): zoom(1.0): z(1502)));
-    actors.push(act!(text: align(0.5, 0.5): xy(w * 0.5, h * 0.5 - 10.0): font("miso"): settext(format!("{entry}_")): zoom(1.0): z(1502)));
     let hint = if state.twitch_channel_invalid {
         "InvalidChannel"
     } else {
         "ChannelEntryHelp"
     };
-    actors.push(act!(text: align(0.5, 0.5): xy(w * 0.5, h * 0.5 + 45.0): font("miso"): settext(tr("OptionsStreaming", hint)): zoom(0.75): z(1502)));
+    push_text_entry(
+        actors,
+        tr("OptionsStreaming", "ChannelTitle"),
+        entry,
+        tr("OptionsStreaming", hint),
+    );
+}
+
+/// The panel a line of text is typed in, over the menu.
+pub(super) fn push_text_entry(
+    actors: &mut Vec<Actor>,
+    title: Arc<str>,
+    entry: &str,
+    hint: Arc<str>,
+) {
+    let w = screen_width();
+    let h = screen_height();
+    let panel_w = (w - 40.0).min(520.0);
+    actors.push(act!(quad: align(0.0, 0.0): xy(0.0, 0.0): zoomto(w, h): diffuse(0.0, 0.0, 0.0, 0.85): z(1500)));
+    actors.push(act!(quad: align(0.5, 0.5): xy(w * 0.5, h * 0.5): zoomto(panel_w, 180.0): diffuse(0.08, 0.08, 0.12, 1.0): z(1501)));
+    actors.push(act!(text: align(0.5, 0.5): xy(w * 0.5, h * 0.5 - 60.0): font("miso"): settext(title): zoom(1.0): z(1502)));
+    actors.push(act!(text: align(0.5, 0.5): xy(w * 0.5, h * 0.5 - 10.0): font("miso"): settext(format!("{entry}_")): maxwidth(panel_w - 30.0): zoom(1.0): z(1502)));
+    actors.push(act!(text: align(0.5, 0.5): xy(w * 0.5, h * 0.5 + 45.0): font("miso"): settext(hint): zoom(0.75): z(1502)));
 }
 
 #[cfg(test)]

@@ -768,7 +768,8 @@ impl App {
     }
 
     pub(super) fn sync_main_menu_runtime_view(&mut self) {
-        let view = crate::main_menu::runtime_view(self.state.coin.coin_balance());
+        let mut view = crate::main_menu::runtime_view(self.state.coin.coin_balance());
+        view.showdown = self.showdown.status();
         self.state.screens.menu_state.sync_runtime(view);
     }
 
